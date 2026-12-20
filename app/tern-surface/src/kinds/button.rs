@@ -108,8 +108,7 @@ pub fn tooltip(look: &Look<'_>, title: Option<&str>, reason: Option<&str>) -> Op
 	if look.keys.is_empty() {
 		return None;
 	}
-	let caps: Vec<String> = look.keys.iter().map(|k| stencil_kit::keycap(k)).collect();
-	Some(format!("{}  {}", look.text, caps.join("+")))
+	Some(format!("{}  {}", look.text, stencil_kit::named_chord(&look.keys)))
 }
 
 /// The tooltip of `button` node `node` ([`tooltip`]).

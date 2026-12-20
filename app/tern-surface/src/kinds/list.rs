@@ -429,8 +429,7 @@ impl ItemView {
 				if ui.component_state::<Kbds>(self.hint).is_none() {
 					ui.attach_component::<Kbds>(self.hint, Kbds::default());
 				}
-				let keys: Vec<&str> = new.hint.iter().map(String::as_str).collect();
-				ui.patch_component::<Kbds>(self.hint, Kbds::default().named_keys(&keys));
+				ui.patch_component::<Kbds>(self.hint, Kbds::default().named_keys(&new.hint));
 			}
 			ui.toggle_class(self.hint, "sf-hidden", new.hint.is_empty());
 		}

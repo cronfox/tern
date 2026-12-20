@@ -31,7 +31,7 @@ use crate::{
 	session::{Pane, sqlite::SqliteBlock},
 	settings::sqlite::SqliteSettings,
 	view::{
-		Tern,
+		Tern, keymap, menus,
 		sqlite::{SqliteView, phone_query::PageHead},
 	},
 };
@@ -562,7 +562,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	if selection {
 		items.push(
 			MenuItem::new(tr!("sqlite.execute_log.copy"))
-				.sub(crate::view::menus::glyphs("⌘C"))
+				.sub(menus::spelled("cmd+c"))
 				.on_click(move |doc: &mut UiDocument| {
 					code.command(doc, stencil_ui::EditCommand::Copy);
 				}),
@@ -571,7 +571,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	if !empty {
 		items.extend([
 			MenuItem::new(tr!("sqlite.execute_log.select_all"))
-				.sub(crate::view::menus::glyphs("⌘A"))
+				.sub(menus::spelled("cmd+a"))
 				.on_click(move |doc: &mut UiDocument| {
 					code.command(doc, stencil_ui::EditCommand::SelectAll);
 				}),
@@ -580,7 +580,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	}
 	items.push(
 		MenuItem::new(tr!("sqlite.execute_log.find"))
-			.sub(crate::view::menus::glyphs("⌘F"))
+			.sub(menus::action(&keymap::Action::Code(CodeChord::Find(false))))
 			.on_click(move |doc: &mut UiDocument| {
 				code.run_chord(doc, CodeChord::Find(false));
 			}),

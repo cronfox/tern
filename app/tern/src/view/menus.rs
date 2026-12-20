@@ -427,6 +427,11 @@ pub(super) fn keycaps(command: Command) -> MenuChild {
 	chord_fragment(command.keys())
 }
 
+/// A view action's effective binding, with the same presentation as commands.
+pub(super) fn action(action: &super::keymap::Action) -> MenuChild {
+	chord_fragment(super::keymap::shown_caps(action))
+}
+
 /// Keycaps `caps` (a chord's, `["⌘", "C"]`; [`super::keymap::caps`]) for a
 /// menu row's trailing slot, drawn as [`keycaps`] draws a command's; nothing
 /// when empty.

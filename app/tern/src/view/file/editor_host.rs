@@ -61,7 +61,20 @@ pub(in crate::view) fn policy(id: u64, waker: stencil_thread::Wake) -> EditorPol
 		opens_disassembler: true,
 		adds_languages: cfg!(native),
 		mode_keys: mode_keys(),
+		save_keys: |kind, mode| {
+			if can_save(kind, mode) {
+				crate::view::commands::Command::Save.keys()
+			} else {
+				Vec::new()
+			}
+		},
+		binds_edit: |press, command| {
+			crate::view::keys::binds(press, &crate::view::keymap::Action::Edit(command))
+		},
 		markdown_chord: crate::view::keys::markdown_chord,
+		markdown_keys: |chord| {
+			crate::view::keymap::shown_label(&crate::view::keymap::Action::Markdown(chord))
+		},
 		waker: Some(Rc::new(move |_, _| waker.clone())),
 		open_value_editor: Some(Rc::new(move |doc, _, value| {
 			crate::view::defer(doc, move |app| {
@@ -250,6 +263,13 @@ pub(in crate::view) fn mode(app: &mut Tern, id: u64, mode: Mode) {
 	bind::choose_mode(app, id, false);
 	app.session.set_file_mode(id, mode);
 	app.render();
+}
+
+/// The outline and forms edit the text in place, so Save applies there too.
+pub(in crate::view) const fn can_save(kind: Kind, mode: Mode) -> bool {
+	mode.is_text()
+		|| (kind.is_text()
+			&& matches!(mode, Mode::Outline | Mode::Form | Mode::Packages | Mode::Rules))
 }
 
 /// Mode toggle shortcut shown in tooltips.

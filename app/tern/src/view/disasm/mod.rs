@@ -53,7 +53,11 @@ pub use self::state::{
 	InspectorState, LINEAR_PAGE_ROWS, LinearState, PendingKind, PseudoState, ReplEntry, ResizeDrag,
 	ResizeTarget, SidebarState, TopMenuKind,
 };
-use super::{Tern, keymap::DisasmChord, services::Capability};
+use super::{
+	Tern,
+	keymap::{self, Action, DisasmChord},
+	services::Capability,
+};
 use crate::session::{
 	Pane,
 	disasm::{
@@ -64,6 +68,36 @@ use crate::session::{
 	file::{FileRef, Open, Where},
 	hosts,
 };
+
+/// Prefer the configured action. These three also have local Shift gestures
+/// in `keys::handle_key` but no default binding in the keymap.
+fn chord_label(chord: DisasmChord) -> String {
+	let label = keymap::shown_label(&Action::Disasm(chord));
+	if !label.is_empty() {
+		return label;
+	}
+	let local = match chord {
+		DisasmChord::XrefsTree => "shift+x",
+		DisasmChord::PosteriorComment => "shift+i",
+		DisasmChord::ExportFile => "shift+e",
+		_ => return label,
+	};
+	let keys = [local.parse().expect("local disassembler shortcut")];
+	let map = keymap::current();
+	if map.unbinds(&keys) || map.starts(&keys) {
+		return label;
+	}
+	keymap::label(&keymap::caps(&keys))
+}
+
+fn chord_title(title: &str, chord: DisasmChord) -> String {
+	let keys = chord_label(chord);
+	if keys.is_empty() {
+		title.to_owned()
+	} else {
+		format!("{title}  {keys}")
+	}
+}
 
 /// Opens `file` in a new (or reused) `DisasmBlock` pane at `how`.
 pub fn open_file(app: &mut Tern, file: FileRef, how: Where) -> Option<u64> {
@@ -245,9 +279,9 @@ impl RetainedComponent for DisasmPane {
 			.as_deref()
 			.map_or_else(String::new, |s| format!("{s} › "));
 		let save_title = if p.dirty {
-			"Save database (unsaved changes)  ⌘S"
+			"Save database (unsaved changes)"
 		} else {
-			"Save database  ⌘S"
+			"Save database"
 		};
 
 		let slice_pills: Vec<(String, bool)> = p
@@ -372,12 +406,12 @@ impl RetainedComponent for DisasmPane {
 						<button class="da-ic-btn da-btn-repl"
 							class:on={drawer_open}
 							aria-pressed={bool_str(drawer_open)}
-							title="Toggle console & tools  ⌘J"
+							title={format!("Toggle console & tools  {}", keymap::chord_label("cmd+j"))}
 							aria-label="Toggle console and tools"
 							on:click={DisasmAct::ToggleDrawer}><i:terminal/></button>
 						<button class="da-ic-btn da-btn-save"
 							class:is-dirty={dirty}
-							title={save_title}
+							title={chord_title(save_title, DisasmChord::Save)}
 							aria-label="Save database"
 							on:click={DisasmAct::SaveDb}>
 							<i:save/>

@@ -776,7 +776,11 @@ impl FrontState {
 				MenuItemSpec::Row(MenuRow {
 					key: close_key,
 					label: tr!("shell.close").into_owned(),
-					keys: Some("⌥⌘I".to_owned()),
+					keys: Some(stencil_kit::named_chord(if cfg!(target_os = "macos") {
+						&["alt", "cmd", "i"]
+					} else {
+						&["cmd", "shift", "i"]
+					})),
 					..Default::default()
 				}),
 			],

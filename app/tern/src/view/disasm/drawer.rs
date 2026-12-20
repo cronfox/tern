@@ -6,13 +6,19 @@ use stencil_disasm::{DisasmOp, ExportKind, static_eval_expr};
 use stencil_ui::{Document, Key, NodeId, RetainedComponent, ScrollBlock, Tag, ui};
 use tern_icons::Icon;
 
-use super::{ActiveModal, BackendPhase, DisasmView, DrawerState, PendingKind, ReplEntry};
+use super::{
+	ActiveModal, BackendPhase, DisasmView, DrawerState, PendingKind, ReplEntry, chord_label,
+	chord_title,
+};
 use crate::{
 	session::{
 		Pane,
 		disasm::{DisasmBlock, DrawerTab},
 	},
-	view::Tern,
+	view::{
+		Tern,
+		keymap::{self, Action, DisasmChord},
+	},
 };
 
 #[derive(Clone)]
@@ -79,7 +85,7 @@ struct NavLogRow {
 #[derive(Clone, Default)]
 struct DrawerProps {
 	tab:        DrawerTab,
-	repl_hint:  &'static str,
+	repl_hint:  Option<&'static str>,
 	entries:    Vec<ReplEntry>,
 	logs:       Vec<LogLineData>,
 	patches:    Vec<PatchRowData>,
@@ -101,6 +107,34 @@ struct DrawerPaneState {
 	last_scroll_seq: u64,
 	hist_pos:        Option<usize>,
 	saved_draft:     String,
+}
+
+/// History exposes the alternatives (e.g. Escape and Alt+Left), distinct
+/// from the successive chords of a single binding.
+fn history_title(map: &keymap::Keymap, title: &str, chord: DisasmChord) -> String {
+	let mut text = title.to_owned();
+	for (index, keys) in map.keys(&Action::Disasm(chord)).enumerate() {
+		text.push_str(if index == 0 { " (" } else { " / " });
+		text.push_str(&keymap::label(&keymap::caps(keys)));
+	}
+	if text.len() != title.len() {
+		text.push(')');
+	}
+	text
+}
+
+fn repl_instructions() -> String {
+	let run = chord_label(DisasmChord::RunScript);
+	let mut text = String::from(
+		"Run Python expressions directly inside the live backend session. Use ↑/↓ for history",
+	);
+	if !run.is_empty() {
+		text.push_str(" or ");
+		text.push_str(&run);
+		text.push_str(" to run a script file");
+	}
+	text.push('.');
+	text
 }
 
 struct DrawerPane;
@@ -164,7 +198,7 @@ impl RetainedComponent for DrawerPane {
 					</div>
 					<div class="da-drawer-acts">
 						<button class="da-ic-btn da-drawer-ic" class:hidden={!is_repl} hidden={!is_repl}
-							title="Run Python/IDC script file (Alt+F7)" aria-label="Run Script"
+							title={chord_title("Run Python/IDC script file", DisasmChord::RunScript)} aria-label="Run Script"
 							on:click={DrawerAct::OpenRunScript}>
 							<i:play/>
 						</button>
@@ -173,7 +207,8 @@ impl RetainedComponent for DrawerPane {
 							on:click={DrawerAct::ClearTab}>
 							<i:trash/>
 						</button>
-						<button class="da-ic-btn da-drawer-ic" title="Close drawer (⌘J)" aria-label="Close drawer"
+						<button class="da-ic-btn da-drawer-ic" aria-label="Close drawer"
+							title={format!("Close drawer ({})", keymap::chord_label("cmd+j"))}
 							on:click={DrawerAct::Close}>
 							<i:x/>
 						</button>
@@ -182,7 +217,7 @@ impl RetainedComponent for DrawerPane {
 				<div ref={body_ref} class="da-drawer-body">
 					match p.tab {
 						DrawerTab::Repl => if p.entries.is_empty() {
-							<div class="da-drawer-empty">{p.repl_hint}</div>
+							<div class="da-drawer-empty">{p.repl_hint.map_or_else(repl_instructions, str::to_owned)}</div>
 						} else {
 							for (i, entry) in p.entries.iter().enumerate(), key = i {
 								<div class="da-repl-entry">
@@ -343,9 +378,11 @@ impl RetainedComponent for DrawerPane {
 										<span class="da-insp-cnt">{p.nav_total.to_string()}</span>
 									</span>
 									<div class="da-insp-head-acts">
-										<button class="da-insp-link" title="Navigate back (Esc / ⌘[)"
+										<button class="da-insp-link"
+											title={history_title(&keymap::current(), "Navigate back", DisasmChord::Back)}
 											on:click={DrawerAct::NavBack}>{"Back"}</button>
-										<button class="da-insp-link" title="Navigate forward (⌘])"
+										<button class="da-insp-link"
+											title={history_title(&keymap::current(), "Navigate forward", DisasmChord::Forward)}
 											on:click={DrawerAct::NavForward}>{"Forward"}</button>
 									</div>
 								</div>
@@ -371,11 +408,13 @@ impl RetainedComponent for DrawerPane {
 										<span class="da-insp-cnt">{p.undo_total.to_string()}</span>
 									</span>
 									<div class="da-insp-head-acts">
-										<button class="da-insp-link" title="Undo last database mutation (⌘Z)"
+										<button class="da-insp-link"
+											title={history_title(&keymap::current(), "Undo last database mutation", DisasmChord::Undo)}
 											on:click={DrawerAct::Undo}>
 											<i:undo/><span>{"Undo"}</span>
 										</button>
-										<button class="da-insp-link" title="Redo undone mutation (⇧⌘Z)"
+										<button class="da-insp-link"
+											title={history_title(&keymap::current(), "Redo undone mutation", DisasmChord::Redo)}
 											on:click={DrawerAct::Redo}>
 											<i:redo/><span>{"Redo"}</span>
 										</button>
@@ -597,12 +636,11 @@ pub fn sync(ui: &mut Document, view: &mut DisasmView, block: &DisasmBlock) {
 	};
 
 	let repl_hint = if view.phase != BackendPhase::Ready {
-		"Waiting for backend worker before Python REPL commands can execute."
+		Some("Waiting for backend worker before Python REPL commands can execute.")
 	} else if !view.meta.capabilities.python_repl {
-		"Active backend does not expose a live Python REPL."
+		Some("Active backend does not expose a live Python REPL.")
 	} else {
-		"Run Python expressions directly inside the live backend session. Use ↑/↓ for history or \
-		 Alt+F7 to run a script file."
+		None
 	};
 
 	let logs: Vec<LogLineData> = view
@@ -881,5 +919,36 @@ fn cycle_history(app: &mut Tern, id: u64, root: NodeId, input_node: NodeId, up: 
 			view.drawer.input = val.clone();
 		}
 		app.ui.set_input_value(input_node, &val);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::{
+		settings::{Binding, Settings},
+		view::keymap::{self, Action, DisasmChord, Keymap},
+	};
+
+	#[test]
+	fn history_titles_show_rebound_alternatives_and_omit_unbound_keys() {
+		let mut settings = Settings::default();
+		let back = Action::Disasm(DisasmChord::Back);
+		let forward = Action::Disasm(DisasmChord::Forward);
+		for (keys, actions) in Keymap::defaults(&settings).binds() {
+			if actions.contains(&back) || actions.contains(&forward) {
+				settings
+					.keybinds
+					.insert(keymap::spelled(keys), Binding::Many(Vec::new()));
+			}
+		}
+		for keys in ["f8", "f9>f10"] {
+			settings
+				.keybinds
+				.insert(keys.to_owned(), Binding::One(back.to_string()));
+		}
+		let (map, errors) = Keymap::new(&settings, &[]);
+		assert!(errors.is_empty(), "{errors:?}");
+		assert_eq!(super::history_title(&map, "Back", DisasmChord::Back), "Back (F8 / F9 F10)");
+		assert_eq!(super::history_title(&map, "Forward", DisasmChord::Forward), "Forward");
 	}
 }

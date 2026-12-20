@@ -3414,12 +3414,7 @@ fn kit_menu(
 					row = row.lead(icon);
 				}
 				if !entry.keys.is_empty() {
-					let caps: Vec<String> = entry
-						.keys
-						.iter()
-						.map(|key| stencil_kit::keycap(key))
-						.collect();
-					row = row.sub(crate::view::menus::chord(&caps));
+					row = row.keys(&stencil_kit::named_chord(&entry.keys));
 				}
 				if let Some(on) = entry.checked {
 					row = if entry.radio.is_some() {

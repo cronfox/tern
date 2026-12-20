@@ -564,7 +564,7 @@ fn node_menu(app: &mut Tern, id: u64, node: u32, x: f32, y: f32) {
 	items.push(
 		MenuItem::new(tr!("widgets.profiler_input.copy_name"))
 			.lead(Icon::Copy)
-			.sub(crate::view::menus::glyphs("⌘C"))
+			.sub(menus::keycaps(crate::view::commands::Command::Copy))
 			.on_click(move |doc: &mut Document| doc.copy(name.clone())),
 	);
 	items.push(

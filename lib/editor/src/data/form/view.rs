@@ -726,7 +726,7 @@ impl FormView {
 								<div ref={b.mark(Sel::AddDep)} class="ed-df-addrow" on:click={move |doc, _| add_dep(doc, root)}>
 									<i:plus/>
 									<span class="ed-df-add-label">{if recipe == Recipe::Npm { tr!("data_form.add_package") } else { tr!("data_form.add_crate") }}</span>
-									<span class="ed-df-kbd">"⌘N"</span>
+									<span class="ed-df-kbd">{stencil_kit::primary_chord("N")}</span>
 								</div>
 							}
 						}

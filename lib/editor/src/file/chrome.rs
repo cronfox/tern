@@ -430,11 +430,24 @@ impl FileView {
 		self.fit_bar(ui);
 	}
 
-	/// Relabels the mode control's tooltips from the host's current
-	/// [`EditorPolicy::mode_keys`]. The app calls this after its keymap
-	/// changes, so a rebind shows at once instead of at the next mount.
+	/// Relabels mounted controls after the host's keymap changes.
 	pub fn refresh_keys(&mut self, ui: &mut UiDocument) {
 		self.apply_chrome(ui);
+		if let Some(outline) = self.data().and_then(|h| h.view(ui)?.outline_handle()) {
+			outline.with(ui, |ui, view| view.refresh_keys(ui));
+		}
+		self.refresh_recreate(ui);
+	}
+
+	/// A rebind or mode switch can change whether Save has a shortcut.
+	fn refresh_recreate(&mut self, ui: &mut UiDocument) {
+		if !self.touch.on
+			&& let Some(status) = &self.disk.shown
+			&& matches!(status.bar, Bar::Deleted { .. })
+		{
+			let failed = status.save_failed.clone();
+			self.sync_bar(ui, status.bar, failed.as_ref());
+		}
 	}
 
 	/// Applies the toolbar spec of the current kind and mode ([`chrome`]):
@@ -490,8 +503,7 @@ impl FileView {
 		let keys = if spec.modes.contains(&Mode::Table) {
 			""
 		} else {
-			ui.context::<EditorPolicy>(self.root)
-				.map_or("⌘E", |p| p.mode_keys.as_str())
+			crate::host::policy_mode_keys(ui, self.root)
 		};
 		let old = self.head.chrome.replace(spec);
 		let keys_changed = self.head.mode_keys != keys;
@@ -499,6 +511,9 @@ impl FileView {
 			keys.clone_into(&mut self.head.mode_keys);
 		} else if old == Some(spec) {
 			return;
+		}
+		if old.is_some_and(|old| old.kind != spec.kind || old.mode != spec.mode) {
+			self.refresh_recreate(ui);
 		}
 		ui.set_attr(self.root, "data-kind", kind_name(spec.kind));
 		ui.set_attr(self.root, "data-mode", spec.mode.name());
@@ -1080,6 +1095,15 @@ impl FileView {
 		ui.toggle_class(self.root, "barred", bar != Bar::None || failed.is_some());
 		let root = self.root;
 		let desktop_bar = if self.touch.on { Bar::None } else { bar };
+		let save_keys = if matches!(desktop_bar, Bar::Deleted { .. }) {
+			let keys = ui
+				.context::<EditorPolicy>(root)
+				.map(|p| p.save_keys)
+				.unwrap_or(crate::host::default_save_keys);
+			keys(self.kind, self.mode)
+		} else {
+			Vec::new()
+		};
 		let disk_card = self.prepare_disk_card(if self.touch.on { bar } else { Bar::None });
 		let mut disk_note = NodeId::default();
 		let has_conflict = matches!(disk_card, Some((Bar::Conflict, _)));
@@ -1151,7 +1175,12 @@ impl FileView {
 							<span class="ed-bar-t">{tr!("file_disk.deleted_bar")}</span>
 							<span class="ed-sp"/>
 							<span>
-								<button class="btn sm" class:quiet={!dirty} on:click={move |ui, _| ui.emit(root, EditorAction::File(FileAction::Recreate))}>{tr!("file_actions.recreate")}<Kbds keys={&["⌘", "S"]}/></button>
+								<button class="btn sm" class:quiet={!dirty} on:click={move |ui, _| ui.emit(root, EditorAction::File(FileAction::Recreate))}>
+									{tr!("file_actions.recreate")}
+									if !save_keys.is_empty() {
+										<Kbds keys={&save_keys}/>
+									}
+								</button>
 							</span>
 							<button class="btn sm quiet" on:click={move |ui, _| ui.emit(root, EditorAction::File(FileAction::Close))}>{tr!("file_actions.close")}</button>
 						</div>

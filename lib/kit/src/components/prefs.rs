@@ -1325,7 +1325,7 @@ fn localize(doc: &mut Document, root: NodeId) {
 	}
 	if let Some(search) = search {
 		let label = stencil_i18n::tr!("prefs.search");
-		doc.set_attr(search.input, "title", format!("{label}  ⌘F"));
+		doc.set_attr(search.input, "title", format!("{label}  {}", super::primary_chord("F")));
 		doc.set_attr(search.input, "placeholder", label.clone());
 		doc.set_attr(search.input, "aria-label", label);
 		if let Some(clear) = search.clear {

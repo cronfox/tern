@@ -731,7 +731,7 @@ pub fn open_browse(app: &mut Tern, kind: Browse) {
 			(&["/"], &tr!("stage.picker.open_folder")),
 			(&["⌫"], &tr!("stage.picker.hint_up")),
 			(&["↵"], &tr!("stage.picker.new_tab")),
-			(&["⌘", "↵"], "split"),
+			(&[&super::keymap::chord_label("cmd"), "↵"], "split"),
 		]),
 		Browse::Insert => legend(app, &[
 			(&["/"], &tr!("stage.picker.open_folder")),

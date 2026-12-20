@@ -479,8 +479,8 @@ pub fn toggle_row(app: &mut Tern, i: usize, deep: bool) {
 			let n = root.flat.expand(&root.tree, view, i);
 			root.follow_splices();
 			if deep && n >= DEEP_LIMIT {
-				let (text, sub) = filetree::DEEP_STOPPED;
-				stencil_kit::toast_level(&mut app.ui, stencil_kit::ToastLevel::Info, text, sub);
+				let (text, sub) = filetree::deep_stopped();
+				stencil_kit::toast_level(&mut app.ui, stencil_kit::ToastLevel::Info, text, &sub);
 			}
 		} else {
 			let tail = row.tail;

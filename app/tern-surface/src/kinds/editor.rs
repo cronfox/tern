@@ -3003,9 +3003,9 @@ fn draw_addons(ui: &mut Document, el: NodeId, ed: &mut Ed, add: &Addons) {
 		ui.add_class(caps, "kbds");
 		ui.add_class(caps, "sf-in-keys");
 		ui.set_attr(caps, "aria-hidden", "true");
-		// One cap for the chord (⌘F), as a search field's hint.
-		let chord: String = add.keys.iter().map(|k| stencil_kit::keycap(k)).collect();
-		stencil_kit::Kbd::default().key(chord).mount_in(ui, caps);
+		stencil_kit::Kbds::default()
+			.named_keys(&add.keys)
+			.mount_into(ui, caps);
 		put(ui, caps, Some(mode));
 	}
 	// Attached to the ring, at the end.

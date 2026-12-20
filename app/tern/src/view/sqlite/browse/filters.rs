@@ -65,7 +65,6 @@ impl Filters {
 			.sm(true)
 			.placeholder(tr!("sqlite.browse_filters.filter_in_any_column"))
 			.label(tr!("sqlite.browse_filters.filter_in_any_column"))
-			.keys("⇧⌘F")
 			.render(ui, tools);
 		ui.add_class(global.root, "sq-gfilter");
 		ui.set_attr(global.input, "spellcheck", "false");

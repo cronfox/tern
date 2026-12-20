@@ -2,7 +2,10 @@
 //! block: toolbar and breadcrumbs, the stage host, Preview & Inspector, Quick
 //! Look and the status bar.
 
-use std::path::{Path, PathBuf};
+use std::{
+	path::{Path, PathBuf},
+	sync::LazyLock,
+};
 
 use stencil_files::model::Load;
 use stencil_ui::{Document, Key, NodeId, PointerButton, RetainedComponent, Tag, ui};
@@ -27,7 +30,7 @@ use crate::{
 		file::FileRef,
 		hosts,
 	},
-	view::Tern,
+	view::{Tern, keymap::chord_label},
 };
 
 /// Typed actions emitted by the Explorer pane's toolbar, grips and footer
@@ -318,6 +321,16 @@ impl RetainedComponent for ExplorerPane {
 		let smaller_grid = p.grid_size.saturating_sub(16).max(MIN_GRID_SIZE);
 		let larger_grid = p.grid_size.saturating_add(16).min(MAX_GRID_SIZE);
 
+		// Explorer handles these chords directly. Their labels stay the same
+		// for the life of the process, even when Ctrl and Command are swapped.
+		macro_rules! fixed_title {
+			($label:literal, $keys:expr) => {{
+				static TITLE: LazyLock<String> =
+					LazyLock::new(|| format!(concat!($label, " ({})"), $keys));
+				TITLE.as_str()
+			}};
+		}
+
 		ui!(patch doc, root =>
 			<div class={root_cls} tabindex="-1" role="region" aria-label="Files">
 				<div class="ex-bar">
@@ -326,13 +339,13 @@ impl RetainedComponent for ExplorerPane {
 							title={format!("Home: {}", p.home)} aria-label="Home"
 							on:click={PaneAct::GoHome}><i:home/></button>
 						<button class="icon-btn sm ex-tbtn" class:dis={!p.can_back} type="button"
-							title="Back (⌘[)" aria-label="Back"
+							title={fixed_title!("Back", chord_label("cmd+["))} aria-label="Back"
 							on:click={PaneAct::GoBack}><i:back/></button>
 						<button class="icon-btn sm ex-tbtn" class:dis={!p.can_forward} type="button"
-							title="Forward (⌘])" aria-label="Forward"
+							title={fixed_title!("Forward", chord_label("cmd+]"))} aria-label="Forward"
 							on:click={PaneAct::GoForward}><i:forward/></button>
 						<button class="icon-btn sm ex-tbtn" class:dis={!p.can_up} type="button"
-							title="Enclosing folder (⌘↑)" aria-label="Up"
+							title={fixed_title!("Enclosing folder", chord_label("cmd+up"))} aria-label="Up"
 							on:click={PaneAct::GoUp}><i:arrow-up/></button>
 					</div>
 
@@ -412,16 +425,16 @@ impl RetainedComponent for ExplorerPane {
 
 					<div class="ex-seg" role="group" aria-label="View mode">
 						<button class="ex-seg-btn" class:on={p.mode == ViewMode::Grid} type="button"
-							title="Grid view (⌘1)" aria-label="Grid view"
+							title={fixed_title!("Grid view", chord_label("cmd+1"))} aria-label="Grid view"
 							on:click={PaneAct::SetMode(ViewMode::Grid)}><i:grid/></button>
 						<button class="ex-seg-btn" class:on={p.mode == ViewMode::List} type="button"
-							title="List view (⌘2)" aria-label="List view"
+							title={fixed_title!("List view", chord_label("cmd+2"))} aria-label="List view"
 							on:click={PaneAct::SetMode(ViewMode::List)}><i:list/></button>
 						<button class="ex-seg-btn" class:on={p.mode == ViewMode::Columns} type="button"
-							title="Columns view (⌘3)" aria-label="Columns view"
+							title={fixed_title!("Columns view", chord_label("cmd+3"))} aria-label="Columns view"
 							on:click={PaneAct::SetMode(ViewMode::Columns)}><i:columns/></button>
 						<button class="ex-seg-btn" class:on={p.mode == ViewMode::Gallery} type="button"
-							title="Gallery view (⌘4)" aria-label="Gallery view"
+							title={fixed_title!("Gallery view", chord_label("cmd+4"))} aria-label="Gallery view"
 							on:click={PaneAct::SetMode(ViewMode::Gallery)}><i:cards/></button>
 					</div>
 
@@ -430,13 +443,13 @@ impl RetainedComponent for ExplorerPane {
 							title="Sort & group" aria-label="Sort and group"
 							on:click={|doc, ev| doc.emit(ev.current, PaneAct::ShowSortMenu(ev.current))}><i:sliders/></button>
 						<button class="icon-btn sm ex-tbtn" class:on={p.show_hidden} type="button"
-							title="Show hidden files (⌘.)" aria-label="Show hidden files"
+							title={fixed_title!("Show hidden files", chord_label("cmd+."))} aria-label="Show hidden files"
 							on:click={PaneAct::ToggleHidden}><i:eye/></button>
 						<button class="icon-btn sm ex-tbtn" type="button"
-							title="New folder (⇧⌘N)" aria-label="New folder"
+							title={fixed_title!("New folder", chord_label("shift+cmd+n"))} aria-label="New folder"
 							on:click={PaneAct::NewFolder}><i:folder-plus/></button>
 						<button class="icon-btn sm ex-tbtn" class:on={p.preview_open} type="button"
-							title="Toggle preview & inspector (⌥⌘P)" aria-label="Toggle preview"
+							title={fixed_title!("Toggle preview & inspector", chord_label("alt+cmd+p"))} aria-label="Toggle preview"
 							on:click={PaneAct::TogglePreview}><i:dock-right/></button>
 					</div>
 				</div>
@@ -462,7 +475,8 @@ impl RetainedComponent for ExplorerPane {
 										<button class="icon-btn sm" type="button" title="Full-pane preview (Space)"
 											on:click={DetailAct::ToggleQuickLook}><i:full-screen/></button>
 									}
-									<button class="btn sm accent" type="button" title="Open (⏎)"
+									<button class="btn sm accent" type="button"
+										title={fixed_title!("Open", stencil_kit::named_chord(&["enter"]))}
 										on:click={|doc, ev| {
 											doc.emit(ev.current, DetailAct::Open { beside: false, alt: ev.mods.alt });
 										}}>"Open"</button>
@@ -488,13 +502,14 @@ impl RetainedComponent for ExplorerPane {
 										<div class="ex-k">"Total Size"</div><div class="ex-v tab">{size.clone()}</div>
 									</div>
 									<div class="ex-insp-acts">
-										<button class="icon-btn sm" type="button" title="Copy (⌘C)" aria-label="Copy"
+										<button class="icon-btn sm" type="button" title={fixed_title!("Copy", chord_label("cmd+c"))} aria-label="Copy"
 											on:click={DetailAct::Copy}><i:copy/></button>
-										<button class="icon-btn sm" type="button" title="Cut (⌘X)" aria-label="Cut"
+										<button class="icon-btn sm" type="button" title={fixed_title!("Cut", chord_label("cmd+x"))} aria-label="Cut"
 											on:click={DetailAct::Cut}><i:scissors/></button>
-										<button class="icon-btn sm" type="button" title="Duplicate (⌘D)" aria-label="Duplicate"
+										<button class="icon-btn sm" type="button" title={fixed_title!("Duplicate", chord_label("cmd+d"))} aria-label="Duplicate"
 											on:click={DetailAct::Duplicate}><i:stack/></button>
-										<button class="icon-btn sm bad" type="button" title="Move to Trash (⌘⌫)" aria-label="Move to Trash"
+										<button class="icon-btn sm bad" type="button"
+											title={fixed_title!("Move to Trash", chord_label(super::input::trash_key()))} aria-label="Move to Trash"
 											on:click={DetailAct::Trash}><i:trash/></button>
 									</div>
 								},
@@ -535,7 +550,7 @@ impl RetainedComponent for ExplorerPane {
 										<div class="ex-k">"Location"</div><div class="ex-v ex-v-path" title={location.clone()}>{location.clone()}</div>
 									</div>
 									<div class="ex-insp-acts">
-										<button class="icon-btn sm" type="button" title="New Folder (⇧⌘N)" aria-label="New Folder"
+										<button class="icon-btn sm" type="button" title={fixed_title!("New Folder", chord_label("shift+cmd+n"))} aria-label="New Folder"
 											on:click={DetailAct::NewFolder}><i:folder-plus/></button>
 										<button class="icon-btn sm" type="button" title="Open Terminal Here" aria-label="Open Terminal Here"
 											on:click={DetailAct::TerminalHere}><i:terminal/></button>
@@ -582,11 +597,11 @@ impl RetainedComponent for ExplorerPane {
 					</div>
 					<div class="ex-foot-r">
 						if p.can_undo {
-							<button class="ex-foot-btn" type="button" title="Undo file operation (⌘Z)"
+							<button class="ex-foot-btn" type="button" title={fixed_title!("Undo file operation", chord_label("cmd+z"))}
 								on:click={PaneAct::Undo}>"Undo"</button>
 						}
 						if p.can_redo {
-							<button class="ex-foot-btn" type="button" title="Redo file operation (⇧⌘Z)"
+							<button class="ex-foot-btn" type="button" title={fixed_title!("Redo file operation", chord_label("shift+cmd+z"))}
 								on:click={PaneAct::Redo}>"Redo"</button>
 						}
 						if p.mode == ViewMode::Grid {

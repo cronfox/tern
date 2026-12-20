@@ -69,6 +69,7 @@ pub mod tools;
 pub mod world;
 
 use std::{
+	borrow::Cow,
 	collections::HashMap,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -97,7 +98,7 @@ use tern_icons::Icon;
 
 use super::{
 	Tern, guard,
-	keymap::{SqliteChord, sqlite::tools::Key as ToolsKey},
+	keymap::{self, SqliteChord, sqlite::tools::Key as ToolsKey},
 	menus,
 	pathask::{self, PathAsk, PathKind},
 	services::{self, Capability},
@@ -793,7 +794,8 @@ impl RetainedComponent for SqlitePane {
 			.class("sq-chip mem")
 			.label(tr!("sqlite.database.in_memory"))
 			.title(tr!("sqlite.database.an_in_memory_database_closing_it_loses"));
-		let write_kbds = Kbds::default().keys(&["⌘", "S"]);
+		let write_keys = keymap::shown_caps(&keymap::Action::Sqlite(SqliteChord::Write));
+		let (write_title, write_kbds) = chord_button(SqliteChord::Write, &write_keys);
 
 		let noted = !matches!(p.state_card, StateCardKind::None);
 		let dir = p.dir.as_str();
@@ -896,7 +898,7 @@ impl RetainedComponent for SqlitePane {
 							class:busy={write_busy}
 							disabled={(!can_write).then_some("")}
 							aria-disabled={(!can_write).then_some("true")}
-							title={chord_title(SqliteChord::Write)}
+							title={write_title}
 							aria-label={SqliteChord::Write.label().into_owned()}
 							on:click={SqliteAct::Write}>
 							<span class="lbl">{tr!("sqlite.database.write_changes")}</span>
@@ -1218,7 +1220,29 @@ fn mount(
 
 /// A chord's tooltip: its label and keys (`Write changes  ⌘S`).
 fn chord_title(chord: SqliteChord) -> String {
-	let keys = super::keymap::shown_label(&super::keymap::Action::Sqlite(chord));
+	title_with_keys(chord, &keymap::shown_label(&keymap::Action::Sqlite(chord)))
+}
+
+/// The button and its tooltip show the same binding.
+fn chord_button(chord: SqliteChord, caps: &[Cow<'static, str>]) -> (String, Kbds) {
+	(title_with_keys(chord, &keymap::label(caps)), Kbds::default().keys(caps))
+}
+
+/// Shared shortcuts depend on which block and sheet have the keys.
+fn area_caps(app: &Tern, id: u64, chord: SqliteChord) -> Vec<Cow<'static, str>> {
+	if focused(app) == Some(id)
+		&& let Some(view) = app.stage.registered::<SqliteView>(id)
+		&& view.is_open()
+		&& !view.in_sheet(&app.ui)
+		&& !view.dialogs.is_open()
+	{
+		super::keys::available_caps(app, &keymap::Action::Sqlite(chord))
+	} else {
+		Vec::new()
+	}
+}
+
+fn title_with_keys(chord: SqliteChord, keys: &str) -> String {
 	let label = chord.label();
 	if keys.is_empty() {
 		label.into_owned()
@@ -2265,29 +2289,38 @@ pub(super) fn sync_provider(app: &mut Tern) {
 }
 
 fn sync(app: &mut Tern, id: u64) {
-	let phone_on = super::phone::on(app);
-	let Tern { ui, session, stage, .. } = app;
-	if let Some(view) = stage.registered_mut::<SqliteView>(id)
-		&& let Some(block) = session.pane(id).and_then(Pane::sqlite)
-	{
-		view.phone.on = phone_on;
-		sync_view(ui, view, block, &session.settings.sqlite);
-	}
-}
+	use keymap::sqlite::{browse::Key as Browse, execute::Key as Execute};
 
-/// Brings `view` up to date with `block`.
-fn sync_view(
-	ui: &mut Document,
-	view: &mut SqliteView,
-	block: &SqliteBlock,
-	settings: &SqliteSettings,
-) {
+	let Some(block) = block_of(&app.session, id) else {
+		return;
+	};
+	// Resolve shared bindings before borrowing the stage for the patch.
+	let mut run_keys = Vec::new();
+	let mut filter_keys = String::new();
+	match block.area {
+		Area::Browse => {
+			filter_keys =
+				keymap::label(&area_caps(app, id, SqliteChord::Browse(Browse::GlobalFilter)));
+		},
+		Area::Execute => run_keys = area_caps(app, id, SqliteChord::Execute(Execute::Execute)),
+		Area::Structure | Area::Pragmas => {},
+	}
+	let phone_on = super::phone::on(app);
+	let Some(view) = app.stage.registered_mut::<SqliteView>(id) else {
+		return;
+	};
+	let ui = &mut app.ui;
+	let settings = &app.session.settings.sqlite;
+	view.phone.on = phone_on;
 	sync_chrome(ui, view, block);
 	if view.is_open() {
 		match block.area {
 			Area::Structure => structure::sync(ui, view, block, settings),
-			Area::Browse => browse::sync(ui, view, block, settings),
-			Area::Execute => execute::sync(ui, view, block, settings),
+			Area::Browse => {
+				view.browse.columns.filters.global.set_keys(ui, filter_keys);
+				browse::sync(ui, view, block, settings);
+			},
+			Area::Execute => execute::sync(ui, view, run_keys, settings),
 			Area::Pragmas => pragmas::sync(ui, view, block, settings),
 		}
 		match block.sheet {

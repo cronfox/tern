@@ -2189,10 +2189,10 @@ fn zoom_menu(doc: &mut Document, root: NodeId, ev: &Event) {
 	};
 	let (zoom, fit, actual, rect) = state;
 	let near = |z: f32| (z - zoom).abs() <= 1e-3 * z;
-	let item = |label: String, keys: Option<&str>, on: bool, z: Zoom| PopupItem::Row {
+	let item = |label: String, keys: Option<String>, on: bool, z: Zoom| PopupItem::Row {
 		label,
 		detail: None,
-		keys: keys.map(str::to_owned),
+		keys,
 		icon: None,
 		checked: Some(on),
 		radio: true,
@@ -2202,8 +2202,20 @@ fn zoom_menu(doc: &mut Document, root: NodeId, ev: &Event) {
 			with_state::<ImageView, _>(doc, root, |doc, v| v.zoom(doc, z, None));
 		}),
 	};
+	// A host can reserve the physical digit (not just the character).
+	let mut zero = KeyPress {
+		key:      Key::Char('0'),
+		mods:     stencil_ui::Modifiers { primary: true, ..Default::default() },
+		physical: stencil_ui::Physical { code: stencil_ui::Code::Digit0, unshifted: Some('0') },
+	};
+	let fit_keys = if host_keeps(doc, root, &zero) {
+		zero.mods.primary = false;
+		(!host_keeps(doc, root, &zero)).then(|| String::from("0"))
+	} else {
+		Some(stencil_kit::primary_chord("0"))
+	};
 	let mut items = vec![
-		item(stencil_i18n::tr!("media_image.fit").into_owned(), Some("⌘0"), fit, Zoom::Fit),
+		item(stencil_i18n::tr!("media_image.fit").into_owned(), fit_keys, fit, Zoom::Fit),
 		item(
 			stencil_i18n::tr!("media_image.hundred_percent").into_owned(),
 			None,

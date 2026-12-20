@@ -13,11 +13,11 @@ use stencil_disasm::{
 	DataKind, DisasmOp, ExportKind, FindNextKind, LocalVarInfo, OperandRepr, SearchKind,
 	StringEncoding, TokenKind,
 };
-use stencil_kit::{MenuItem, ToastLevel};
+use stencil_kit::{MenuChild, MenuItem, ToastLevel};
 use stencil_ui::Document;
 use tern_icons::Icon;
 
-use super::{ActiveModal, PendingKind, TopMenuKind};
+use super::{ActiveModal, PendingKind, TopMenuKind, chord_label};
 use crate::{
 	session::{
 		Pane,
@@ -25,8 +25,16 @@ use crate::{
 			DisasmBlock, DrawerTab, LayoutPreset, SideTab, SidebarMode, SplitCompanion, StageSurface,
 		},
 	},
-	view::{Tern, menus as view_menus},
+	view::{
+		Tern,
+		keymap::{Action, DisasmChord},
+		menus as view_menus,
+	},
 };
+
+fn chord_sub(chord: DisasmChord) -> MenuChild {
+	view_menus::action(&Action::Disasm(chord))
+}
 
 /// Curated IDA-style instruction highlight color presets (`0xRRGGBB`).
 const COLOR_PRESETS: [(&str, u32); 5] = [
@@ -76,7 +84,7 @@ pub fn open_actions_menu(app: &mut Tern, id: u64, x: f32, y: f32) {
 			}),
 		MenuItem::new("Search…")
 			.lead(Icon::Search)
-			.keys("⌘F")
+			.sub(chord_sub(DisasmChord::SearchText))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_search_modal(app, id, SearchKind::Text))
 			}),
@@ -213,7 +221,7 @@ fn build_file_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 	vec![
 		MenuItem::new("Load C header…")
 			.lead(Icon::FilePlus)
-			.keys("⌃F9")
+			.sub(chord_sub(DisasmChord::LoadHeader))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_modal(app, id, ActiveModal::LoadHeader { path: String::new() });
@@ -221,7 +229,7 @@ fn build_file_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 			}),
 		MenuItem::new("Run script file…")
 			.lead(Icon::Play)
-			.keys("⌥F7")
+			.sub(chord_sub(DisasmChord::RunScript))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_modal(app, id, ActiveModal::RunScript { path: String::new() });
@@ -232,7 +240,7 @@ fn build_file_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 		MenuItem::separator(),
 		MenuItem::new(save_label)
 			.lead(Icon::Save)
-			.keys("⌘S")
+			.sub(chord_sub(DisasmChord::Save))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::save_db(app, id))
 			}),
@@ -259,13 +267,13 @@ fn build_edit_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 	vec![
 		MenuItem::new("Undo")
 			.lead(Icon::Undo)
-			.keys("⌘Z")
+			.sub(chord_sub(DisasmChord::Undo))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::undo(app, id))
 			}),
 		MenuItem::new("Redo")
 			.lead(Icon::Redo)
-			.keys("⇧⌘Z")
+			.sub(chord_sub(DisasmChord::Redo))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::redo(app, id))
 			}),
@@ -311,7 +319,7 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 			}),
 		MenuItem::new("Jump back")
 			.lead(Icon::Back)
-			.keys("esc")
+			.sub(chord_sub(DisasmChord::Back))
 			.disabled(!has_back)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
@@ -320,7 +328,7 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 			}),
 		MenuItem::new("Jump forward")
 			.lead(Icon::Forward)
-			.keys("⌥→")
+			.sub(chord_sub(DisasmChord::Forward))
 			.disabled(!has_forward)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
@@ -343,14 +351,14 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 			}),
 		MenuItem::new("Xrefs from…")
 			.lead(Icon::ArrowRight)
-			.keys("⌃X")
+			.sub(chord_sub(DisasmChord::XrefsFrom))
 			.disabled(ea == 0)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_modal(app, id, ea, true))
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.disabled(ea == 0)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
@@ -364,7 +372,7 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 		MenuItem::separator(),
 		MenuItem::new("Bookmark position…")
 			.lead(Icon::Star)
-			.keys("⌥M")
+			.sub(view_menus::spelled("alt+m"))
 			.checked(bookmarked)
 			.disabled(ea == 0)
 			.on_click(move |doc: &mut Document| {
@@ -372,7 +380,7 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 			}),
 		MenuItem::new("Jump to bookmark…")
 			.lead(Icon::List)
-			.keys("⌃M")
+			.sub(chord_sub(DisasmChord::JumpBookmark))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_modal(app, id, ActiveModal::JumpBookmark {
@@ -803,7 +811,7 @@ pub fn disasm_row(
 	items.push(
 		MenuItem::new("Bookmark…")
 			.lead(Icon::Star)
-			.keys("⌥M")
+			.sub(view_menus::spelled("alt+m"))
 			.checked(is_bookmarked(app, id, ea))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| open_bookmark_note(app, id, ea))
@@ -1160,7 +1168,7 @@ pub fn pseudo_line(
 		items.push(
 			MenuItem::new("Xrefs tree")
 				.lead(Icon::Tree)
-				.keys("⇧X")
+				.keys(&chord_label(DisasmChord::XrefsTree))
 				.on_click(move |doc: &mut Document| {
 					crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, xref_ea, "to"))
 				}),
@@ -1524,13 +1532,13 @@ pub fn function_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, name: Stri
 			}),
 		MenuItem::new("List xrefs from…")
 			.lead(Icon::ArrowRight)
-			.keys("⌃X")
+			.sub(chord_sub(DisasmChord::XrefsFrom))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_modal(app, id, ea, true))
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -1552,13 +1560,13 @@ pub fn function_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, name: Stri
 			}),
 		MenuItem::new("Edit…")
 			.lead(Icon::Sliders)
-			.keys("⌥P")
+			.sub(chord_sub(DisasmChord::EditFunction))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_edit_function_modal(app, id, ea))
 			}),
 		MenuItem::new("Stack frame…")
 			.lead(Icon::Stack)
-			.keys("⌃K")
+			.sub(chord_sub(DisasmChord::StackFrame))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::jump_to(app, id, ea);
@@ -1626,13 +1634,13 @@ pub fn name_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, name: String) 
 			}),
 		MenuItem::new("List xrefs from…")
 			.lead(Icon::ArrowRight)
-			.keys("⌃X")
+			.sub(chord_sub(DisasmChord::XrefsFrom))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_modal(app, id, ea, true))
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -1727,7 +1735,7 @@ pub fn problem_row(
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -1937,7 +1945,7 @@ pub fn string_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, text: String
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -2131,7 +2139,7 @@ pub fn symbol_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, name: String
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -2211,14 +2219,14 @@ pub fn bookmark_row(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64, note: Stri
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
 		MenuItem::separator(),
 		MenuItem::new("Edit note…")
 			.lead(Icon::Pen)
-			.keys("⌥M")
+			.sub(view_menus::spelled("alt+m"))
 			.on_click(move |doc: &mut Document| {
 				let note_for_edit = note_for_edit.clone();
 				crate::view::defer(doc, move |app| {
@@ -2278,7 +2286,7 @@ pub fn navband(app: &mut Tern, id: u64, x: f32, y: f32, ea: u64) {
 			}),
 		MenuItem::new("Xrefs tree")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, ea, "to"))
 			}),
@@ -2397,13 +2405,13 @@ fn build_xrefs_submenu(id: u64, ea: u64, target_ea: u64) -> MenuItem {
 			}),
 		MenuItem::new("List xrefs from…")
 			.lead(Icon::ArrowRight)
-			.keys("⌃X")
+			.sub(chord_sub(DisasmChord::XrefsFrom))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_modal(app, id, ea, true))
 			}),
 		MenuItem::new("Xrefs tree (to)")
 			.lead(Icon::Tree)
-			.keys("⇧X")
+			.keys(&chord_label(DisasmChord::XrefsTree))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_xrefs_tree(app, id, target_ea, "to"))
 			}),
@@ -2530,7 +2538,7 @@ fn build_convert_submenu(id: u64, ea: u64) -> MenuItem {
 		data_item("Align directive", DataKind::Align),
 		MenuItem::new("Declare struct variable…")
 			.lead(Icon::Box)
-			.keys("⌥Q")
+			.sub(chord_sub(DisasmChord::DeclareStructVar))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_modal(app, id, ActiveModal::DeclareStruct {
@@ -2620,7 +2628,7 @@ fn build_operand_submenu(id: u64, ea: u64, op_index: u32) -> MenuItem {
 		MenuItem::separator(),
 		MenuItem::new("Manual operand…")
 			.lead(Icon::Pen)
-			.keys("⌥F1")
+			.sub(view_menus::spelled("alt+f1"))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_modal(app, id, ActiveModal::ManualOperand {
@@ -2658,7 +2666,7 @@ fn build_comments_submenu(id: u64, ea: u64) -> MenuItem {
 			}),
 		MenuItem::new("Posterior line…")
 			.lead(Icon::ArrowDown)
-			.keys("⇧I")
+			.keys(&chord_label(DisasmChord::PosteriorComment))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_comment_modal(app, id, ea, "posterior"))
 			}),
@@ -2687,7 +2695,7 @@ fn build_functions_submenu(
 			}),
 		MenuItem::new("Edit function…")
 			.lead(Icon::Sliders)
-			.keys("⌥P")
+			.sub(chord_sub(DisasmChord::EditFunction))
 			.disabled(target_fea == 0)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_edit_function_modal(app, id, target_fea))
@@ -2713,7 +2721,7 @@ fn build_functions_submenu(
 		MenuItem::separator(),
 		MenuItem::new("Stack frame…")
 			.lead(Icon::Stack)
-			.keys("⌃K")
+			.sub(chord_sub(DisasmChord::StackFrame))
 			.disabled(target_fea == 0)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_stack_frame(app, id))
@@ -2734,7 +2742,6 @@ fn build_functions_submenu(
 			}),
 		MenuItem::new("Set SP delta…")
 			.lead(Icon::Hash)
-			.keys("⌥K")
 			.disabled(target_fea == 0 || ea == 0)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
@@ -2901,19 +2908,19 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 	vec![
 		MenuItem::new("Text…")
 			.lead(Icon::Search)
-			.keys("⌥T")
+			.sub(chord_sub(DisasmChord::SearchText))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_search_modal(app, id, SearchKind::Text))
 			}),
 		MenuItem::new("Sequence of bytes…")
 			.lead(Icon::Binary)
-			.keys("⌥B")
+			.sub(chord_sub(DisasmChord::SearchBytes))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::open_search_modal(app, id, SearchKind::Bytes))
 			}),
 		MenuItem::new("Immediate value…")
 			.lead(Icon::Hash)
-			.keys("⌥I")
+			.sub(chord_sub(DisasmChord::SearchImmediate))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::open_search_modal(app, id, SearchKind::Immediate)
@@ -2921,14 +2928,14 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 			}),
 		MenuItem::new("Repeat last search")
 			.lead(Icon::Repeat)
-			.keys("⌃T")
+			.sub(chord_sub(DisasmChord::FindNext))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::repeat_last_search(app, id, backward))
 			}),
 		MenuItem::separator(),
 		MenuItem::new("Next code")
 			.lead(Icon::Code)
-			.keys("⌥C")
+			.sub(chord_sub(DisasmChord::FindNextCode))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::find_next(app, id, FindNextKind::Code, backward)
@@ -2936,7 +2943,7 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 			}),
 		MenuItem::new("Next data")
 			.lead(Icon::Hash)
-			.keys("⌥D")
+			.sub(chord_sub(DisasmChord::FindNextData))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::find_next(app, id, FindNextKind::Data, backward)
@@ -2951,7 +2958,7 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 			}),
 		MenuItem::new("Next unexplored")
 			.lead(Icon::EyeOff)
-			.keys("⌥U")
+			.sub(chord_sub(DisasmChord::FindNextUnexplored))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					super::find_next(app, id, FindNextKind::Unexplored, backward);
@@ -3006,19 +3013,19 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 		MenuItem::separator(),
 		MenuItem::new("Search highlight up")
 			.lead(Icon::ArrowUp)
-			.keys("⌥↑")
+			.sub(view_menus::spelled("alt+up"))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::search_highlight(app, id, true))
 			}),
 		MenuItem::new("Search highlight down")
 			.lead(Icon::ArrowDown)
-			.keys("⌥↓")
+			.sub(view_menus::spelled("alt+down"))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::search_highlight(app, id, false))
 			}),
 		MenuItem::new("Find register definition")
 			.lead(Icon::ArrowUp)
-			.keys("⇧⌥↑")
+			.sub(view_menus::spelled("shift+alt+up"))
 			.on_click(move |doc: &mut Document| {
 				let reg_def = reg_def.clone();
 				crate::view::defer(doc, move |app| {
@@ -3027,7 +3034,7 @@ fn build_search_items(app: &Tern, id: u64, reg_hint: Option<String>) -> Vec<Menu
 			}),
 		MenuItem::new("Find register use")
 			.lead(Icon::ArrowDown)
-			.keys("⇧⌥↓")
+			.sub(view_menus::spelled("shift+alt+down"))
 			.on_click(move |doc: &mut Document| {
 				let reg_use = reg_use.clone();
 				crate::view::defer(doc, move |app| {
@@ -3119,16 +3126,21 @@ fn build_subviews_submenu(app: &Tern, id: u64) -> MenuItem {
 		.and_then(Pane::disasm)
 		.map_or((false, SideTab::Functions), |b| (b.side_hidden, b.side_tab));
 
-	let entries: [(&str, Option<&str>, Icon, SideTab); 10] = [
-		("Functions", Some("⇧F3"), Icon::Braces, SideTab::Functions),
-		("Names", Some("⇧F4"), Icon::Tag, SideTab::Names),
-		("Strings", Some("⇧F12"), Icon::TextQuote, SideTab::Strings),
-		("Local Types", Some("⇧F1"), Icon::Type, SideTab::Types),
+	let entries = [
+		("Functions", Some(view_menus::spelled("shift+f3")), Icon::Braces, SideTab::Functions),
+		("Names", Some(chord_sub(DisasmChord::OpenNames)), Icon::Tag, SideTab::Names),
+		("Strings", Some(chord_sub(DisasmChord::OpenStrings)), Icon::TextQuote, SideTab::Strings),
+		("Local Types", Some(chord_sub(DisasmChord::OpenTypes)), Icon::Type, SideTab::Types),
 		("Imports", None, Icon::ArrowRight, SideTab::Imports),
 		("Exports", None, Icon::ArrowLeft, SideTab::Exports),
-		("Segments", Some("⇧F7"), Icon::Layers, SideTab::Segments),
-		("Problems", None, Icon::Warn, SideTab::Problems),
-		("Type Libs & Signatures", Some("⇧F11"), Icon::Database, SideTab::Libs),
+		("Segments", Some(chord_sub(DisasmChord::OpenSegments)), Icon::Layers, SideTab::Segments),
+		("Problems", Some(chord_sub(DisasmChord::OpenProblems)), Icon::Warn, SideTab::Problems),
+		(
+			"Type Libs & Signatures",
+			Some(view_menus::spelled("shift+f11")),
+			Icon::Database,
+			SideTab::Libs,
+		),
 		("Bookmarks", None, Icon::Star, SideTab::Bookmarks),
 	];
 
@@ -3142,7 +3154,7 @@ fn build_subviews_submenu(app: &Tern, id: u64) -> MenuItem {
 					crate::view::defer(doc, move |app| super::set_side_tab(app, id, tab))
 				});
 			if let Some(k) = key {
-				item = item.keys(k);
+				item = item.sub(k);
 			}
 			item
 		})
@@ -3219,7 +3231,7 @@ fn build_drawer_submenu(app: &Tern, id: u64) -> MenuItem {
 	items.push(
 		MenuItem::new("Toggle bottom drawer")
 			.lead(Icon::DockDown)
-			.keys("⌘J")
+			.sub(view_menus::spelled("cmd+j"))
 			.checked(drawer_open)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| super::toggle_drawer(app, id, None))

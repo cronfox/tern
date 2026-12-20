@@ -1268,7 +1268,7 @@ fn context_menu(ui: &mut Document, dt: &mut FrontState, i: usize, r: &Row, x: f3
 			MenuItemSpec::Row(MenuRow {
 				key: push(Rc::new(send(R::ExpandRecursive))),
 				label: stencil_i18n::tr!("inspect.elements.expand_recursively").into_owned(),
-				keys: Some("⌥→".to_owned()),
+				keys: Some(stencil_kit::named_chord(&["alt", "right"])),
 				disabled: !r.has_children,
 				..Default::default()
 			}),

@@ -684,11 +684,14 @@ pub(super) fn replaced(
 	}
 	app.search.replacing = None;
 	let plural = |n: u32, one: &'static str, many: &'static str| if n == 1 { one } else { many };
-	let detail = if open_buffers_updated > 0 {
-		format!(
-			"{open_buffers_updated} open {} updated (undoable with ⌘Z)",
-			plural(open_buffers_updated, "file", "files")
-		)
+	let detail = if errors.is_empty() && open_buffers_updated > 0 {
+		let files = plural(open_buffers_updated, "file", "files");
+		let undo = keymap::shown_label(&keymap::Action::Code(stencil_code::keys::Chord::Undo));
+		if undo.is_empty() {
+			format!("{open_buffers_updated} open {files} updated (undoable)")
+		} else {
+			format!("{open_buffers_updated} open {files} updated (undoable with {undo})")
+		}
 	} else {
 		String::new()
 	};

@@ -196,8 +196,14 @@ pub struct EditorPolicy {
 	pub opens_disassembler: bool,
 	/// Whether Markdown code block language menus end with "Add a language…".
 	pub adds_languages:     bool,
-	/// Mode toggle shortcut shown in tooltips (`"⌘E"` by default).
+	/// Mode toggle shortcut shown in tooltips and the outline legend.
 	pub mode_keys:          String,
+	/// Save keycaps on the Recreate button, empty when unbound or unavailable.
+	pub save_keys:          fn(stencil_code::Kind, Mode) -> Vec<std::borrow::Cow<'static, str>>,
+	/// Whether the host binds an edit command to a press in an edit context.
+	/// Unlike `CodePolicy::keeps`, this can be queried before the view has
+	/// focus.
+	pub binds_edit:         fn(&KeyPress, stencil_ui::EditCommand) -> bool,
 	/// Window waker handed to background decode/parse workers.
 	pub waker:              Option<Rc<dyn Fn(&stencil_ui::Document, NodeId) -> Wake>>,
 	/// Opens a scratch editor for a structured string from an outline view.
@@ -216,6 +222,8 @@ pub struct EditorPolicy {
 	/// [`crate::markdown::keys::chord`]).
 	pub markdown_chord:
 		fn(&stencil_ui::Document, NodeId, &KeyPress) -> Option<crate::markdown::keys::Chord>,
+	/// Shortcut shown for a rendered Markdown chord, empty when unbound.
+	pub markdown_keys:      fn(crate::markdown::keys::Chord) -> String,
 	/// Pastes a clipboard image into rendered Markdown (`false` when none).
 	pub paste_image:        Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
 	/// Offers a file picker for an image in rendered Markdown.
@@ -240,19 +248,44 @@ fn default_markdown_chord(
 	crate::markdown::keys::chord(press)
 }
 
+static DEFAULT_MODE_KEYS: std::sync::LazyLock<String> =
+	std::sync::LazyLock::new(|| stencil_kit::primary_chord("E"));
+
+pub(crate) fn policy_mode_keys(doc: &stencil_ui::Document, node: NodeId) -> &str {
+	doc.context::<EditorPolicy>(node)
+		.map_or_else(|| DEFAULT_MODE_KEYS.as_str(), |p| p.mode_keys.as_str())
+}
+
+pub(crate) fn default_save_keys(
+	_: stencil_code::Kind,
+	_: Mode,
+) -> Vec<std::borrow::Cow<'static, str>> {
+	vec![stencil_kit::keycap("cmd").into(), "S".into()]
+}
+
+pub(crate) fn default_markdown_keys(chord: crate::markdown::keys::Chord) -> String {
+	chord
+		.keys()
+		.first()
+		.map_or_default(|keys| stencil_kit::named_chord(&keys.split('+').collect::<Vec<_>>()))
+}
+
 impl Default for EditorPolicy {
 	fn default() -> Self {
 		Self {
 			views_diagrams:     false,
 			opens_disassembler: false,
 			adds_languages:     false,
-			mode_keys:          String::from("⌘E"),
+			mode_keys:          DEFAULT_MODE_KEYS.clone(),
+			save_keys:          default_save_keys,
+			binds_edit:         |_, _| false,
 			waker:              None,
 			open_value_editor:  None,
 			view_image:         None,
 			video_focus:        None,
 			history:            None,
 			markdown_chord:     default_markdown_chord,
+			markdown_keys:      default_markdown_keys,
 			paste_image:        None,
 			pick_image:         None,
 			link_path:          None,
@@ -276,6 +309,8 @@ impl PartialEq for EditorPolicy {
 			&& self.opens_disassembler == other.opens_disassembler
 			&& self.adds_languages == other.adds_languages
 			&& self.mode_keys == other.mode_keys
+			&& std::ptr::fn_addr_eq(self.save_keys, other.save_keys)
+			&& std::ptr::fn_addr_eq(self.binds_edit, other.binds_edit)
 			&& opt_rc_eq(&self.waker, &other.waker)
 			&& opt_rc_eq(&self.open_value_editor, &other.open_value_editor)
 			&& opt_rc_eq(&self.view_image, &other.view_image)
@@ -285,6 +320,7 @@ impl PartialEq for EditorPolicy {
 			}
 			&& opt_rc_eq(&self.history, &other.history)
 			&& std::ptr::fn_addr_eq(self.markdown_chord, other.markdown_chord)
+			&& std::ptr::fn_addr_eq(self.markdown_keys, other.markdown_keys)
 			&& opt_rc_eq(&self.paste_image, &other.paste_image)
 			&& opt_rc_eq(&self.pick_image, &other.pick_image)
 			&& opt_rc_eq(&self.link_path, &other.link_path)

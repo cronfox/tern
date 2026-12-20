@@ -30,6 +30,8 @@ mod run;
 mod script;
 mod tabs;
 
+use std::borrow::Cow;
+
 use stencil_code::{MenuContext, keys::Chord as CodeChord};
 use stencil_db::sqlite::run::Scope;
 use stencil_i18n::tr;
@@ -49,9 +51,12 @@ pub use self::{
 };
 use super::SqliteView;
 use crate::{
-	session::sqlite::SqliteBlock,
 	settings::sqlite::SqliteSettings,
-	view::{Tern, keymap::sqlite::execute::Key as Chord},
+	view::{
+		Tern,
+		keymap::{self, SqliteChord, sqlite::execute::Key as Chord},
+		menus,
+	},
 };
 
 #[derive(Clone, Copy)]
@@ -64,9 +69,10 @@ enum ExecAct {
 
 #[derive(Default)]
 struct ExecuteProps {
-	can_run: bool,
-	running: bool,
-	chips:   Vec<tabs::Chip>,
+	can_run:  bool,
+	running:  bool,
+	run_keys: Vec<Cow<'static, str>>,
+	chips:    Vec<tabs::Chip>,
 }
 
 #[derive(Default)]
@@ -99,7 +105,8 @@ impl RetainedComponent for ExecutePane {
 		let mut bar = NodeId::default();
 		let run_dis = (!p.can_run).then_some("");
 		let stop_dis = (!p.running).then_some("");
-		let kbds = Kbds::default().keys(&["⌘", "⏎"]);
+		let (run_title, kbds) =
+			super::chord_button(SqliteChord::Execute(Chord::Execute), &p.run_keys);
 		ui!(patch doc, root =>
 			<section class="sq-area sq-execute" class:running={p.running} aria-label={tr!("sqlite.execute.execute_sql")}>
 			<div ref={&mut bar} class="sq-x-bar" aria-label={tr!("sqlite.execute.execute_sql")}>
@@ -109,7 +116,7 @@ impl RetainedComponent for ExecutePane {
 				<span class="sq-sp"/>
 				<span class="sq-x-acts sq-hbs" on:pointerdown={|_, ev| ev.stop()}>
 					<button class="btn sm sq-x-run" class:dis={!p.can_run} class:busy={p.running}
-						disabled={run_dis} title={chord_title(Chord::Execute)} aria-label={Chord::Execute.label()}
+						disabled={run_dis} title={run_title} aria-label={Chord::Execute.label()}
 						on:click={ExecAct::Run(Scope::All)}>
 						<i:play/><span class="lbl">{tr!("sqlite.execute.execute")}</span><Kbds props={kbds}/>
 					</button>
@@ -438,7 +445,7 @@ pub fn prepare(app: &mut Tern) {
 pub fn sync(
 	ui: &mut Document,
 	view: &mut SqliteView,
-	_block: &SqliteBlock,
+	run_keys: Vec<Cow<'static, str>>,
 	settings: &SqliteSettings,
 ) {
 	apply_settings(ui, view, settings);
@@ -454,6 +461,7 @@ pub fn sync(
 	ui.patch_component::<ExecutePane>(view.execute.root, ExecuteProps {
 		can_run: view.is_open() && !running,
 		running,
+		run_keys,
 		chips: tabs::chips(&view.execute, settings),
 	});
 	results::sync(ui, view, settings);
@@ -971,19 +979,20 @@ fn menu(app: &mut Tern, block: u64, slot: u32, x: f32, y: f32, at: &MenuContext)
 	let Some(code) = view.execute.index(slot).map(|i| view.execute.tabs[i].code) else {
 		return;
 	};
-	let item = |label: &str, keys: &[&str], cmd: stencil_ui::EditCommand| {
+	let item = |label: &str, keys: &str, cmd: stencil_ui::EditCommand| {
 		stencil_kit::MenuItem::new(label)
-			.sub(crate::view::menus::chord(keys))
+			.sub(menus::spelled(keys))
 			.on_click(move |doc: &mut Document| code.command(doc, cmd))
 	};
-	let chord_item = |label: &str, keys: &[&str], c: CodeChord| {
+	let chord_item = |label: &str, c: CodeChord| {
 		stencil_kit::MenuItem::new(label)
-			.sub(crate::view::menus::chord(keys))
+			.sub(menus::action(&keymap::Action::Code(c)))
 			.on_click(move |doc: &mut Document| code.run_chord(doc, c))
 	};
 	let area = |key: Chord| {
+		let caps = super::area_caps(app, block, SqliteChord::Execute(key));
 		stencil_kit::MenuItem::new(key.label())
-			.sub(chord_sub(key))
+			.sub(menus::chord(&caps))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| chord(app, block, key))
 			})
@@ -993,16 +1002,16 @@ fn menu(app: &mut Tern, block: u64, slot: u32, x: f32, y: f32, at: &MenuContext)
 	let cut = selection && edit;
 	let groups = [
 		vec![
-			edit.then(|| chord_item(&tr!("sqlite.execute.undo"), &["⌘", "Z"], CodeChord::Undo)),
-			edit.then(|| chord_item(&tr!("sqlite.execute.redo"), &["⇧", "⌘", "Z"], CodeChord::Redo)),
+			edit.then(|| chord_item(&tr!("sqlite.execute.undo"), CodeChord::Undo)),
+			edit.then(|| chord_item(&tr!("sqlite.execute.redo"), CodeChord::Redo)),
 		],
 		vec![
-			cut.then(|| item(&tr!("sqlite.execute.cut"), &["⌘", "X"], stencil_ui::EditCommand::Cut)),
+			cut.then(|| item(&tr!("sqlite.execute.cut"), "cmd+x", stencil_ui::EditCommand::Cut)),
 			selection
-				.then(|| item(&tr!("sqlite.execute.copy"), &["⌘", "C"], stencil_ui::EditCommand::Copy)),
+				.then(|| item(&tr!("sqlite.execute.copy"), "cmd+c", stencil_ui::EditCommand::Copy)),
 			edit.then(|| {
 				stencil_kit::MenuItem::new(tr!("sqlite.execute.paste"))
-					.sub(crate::view::menus::glyphs("⌘V"))
+					.sub(menus::spelled("cmd+v"))
 					.on_click(move |doc: &mut Document| {
 						crate::view::defer(doc, move |app| {
 							focus_editor(app, block);
@@ -1011,26 +1020,18 @@ fn menu(app: &mut Tern, block: u64, slot: u32, x: f32, y: f32, at: &MenuContext)
 					})
 			}),
 			cut.then(|| {
-				item(&tr!("sqlite.execute.delete"), &["⌫"], stencil_ui::EditCommand::DeleteBackward)
-			}),
-			Some(item(
-				&tr!("sqlite.execute.select_all"),
-				&["⌘", "A"],
-				stencil_ui::EditCommand::SelectAll,
-			)),
-		],
-		vec![
-			edit.then(|| {
-				chord_item(&tr!("sqlite.execute.toggle_comment"), &["⌘", "/"], CodeChord::Comment)
-			}),
-			Some(chord_item(&tr!("sqlite.execute.find"), &["⌘", "F"], CodeChord::Find(false))),
-			edit.then(|| {
-				chord_item(
-					&tr!("sqlite.execute.find_and_replace"),
-					&["⌥", "⌘", "F"],
-					CodeChord::Find(true),
+				item(
+					&tr!("sqlite.execute.delete"),
+					"backspace",
+					stencil_ui::EditCommand::DeleteBackward,
 				)
 			}),
+			Some(item(&tr!("sqlite.execute.select_all"), "cmd+a", stencil_ui::EditCommand::SelectAll)),
+		],
+		vec![
+			edit.then(|| chord_item(&tr!("sqlite.execute.toggle_comment"), CodeChord::Comment)),
+			Some(chord_item(&tr!("sqlite.execute.find"), CodeChord::Find(false))),
+			edit.then(|| chord_item(&tr!("sqlite.execute.find_and_replace"), CodeChord::Find(true))),
 			Some(stencil_kit::MenuItem::submenu(tr!("sqlite.execute.zoom"), vec![
 				area(Chord::ZoomIn),
 				area(Chord::ZoomOut),

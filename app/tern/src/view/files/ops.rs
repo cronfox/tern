@@ -24,7 +24,7 @@ use crate::{
 	filetree,
 	session::{file::FileRef, hosts},
 	view::{
-		phone_sheet,
+		keymap, phone_sheet,
 		touch::{self, Haptic},
 	},
 };
@@ -123,7 +123,7 @@ pub fn toast(app: &mut Tern, text: &str, sub: &str, error: bool, undo: bool) {
 			text,
 			sub,
 			&stencil_i18n::tr!("files_carly.files_ops.undo"),
-			"⌘Z",
+			&keymap::chord_label("cmd+z"),
 			|doc| {
 				crate::view::defer(doc, |app| {
 					self::undo(app, false);
@@ -878,7 +878,8 @@ pub fn cd_here(app: &mut Tern) {
 		stencil_kit::toast_level(
 			&mut app.ui,
 			ToastLevel::Info,
-			&stencil_i18n::tr!("files_carly.files_ops.busy_inserts_the_path_instead"),
+			&stencil_i18n::tr!("files_carly.files_ops.busy_inserts_the_path_instead")
+				.replace("⌥⏎", &stencil_kit::named_chord(&["alt", "enter"])),
 			"",
 		);
 		return;

@@ -33,6 +33,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Menus, tooltips and buttons in the disassembler, file browser and other views could show Mac shortcuts on Windows and Linux
 - Scrolling or animating a view with finely detailed vector graphics could make Tern stutter
 - Chats and terminals could stop showing new output until Tern restarted when other programs were running outside the window's tabs
 - Opening a file from the file manager could open an extra Tern window with a shell on Linux, or a second tab when the file was already open

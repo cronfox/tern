@@ -809,10 +809,31 @@ fn render_lists(
 	phone: bool,
 	open: Option<&str>,
 ) {
-	let lanes = Side::BOTH.map(|side| (side, side.of(layout)));
+	let reorder = if phone {
+		String::new()
+	} else {
+		format!(
+			"{} · {}",
+			crate::view::keymap::chord_label("alt+up"),
+			crate::view::keymap::chord_label("alt+down")
+		)
+	};
+	let lanes = Side::BOTH.map(|side| {
+		let move_title = if phone {
+			String::new()
+		} else {
+			let chord = if side == Side::Left {
+				"alt+right"
+			} else {
+				"alt+left"
+			};
+			format!("{}  {}", side.other().label(), crate::view::keymap::chord_label(chord))
+		};
+		(side, side.of(layout), move_title)
+	});
 	ui!(patch doc, cols =>
 		<div class="tn-sd-cols">
-			for (side, names) in lanes, key = side.index() {
+			for (side, names, move_title) in lanes, key = side.index() {
 				<div class="tn-sd-side" data-side={side.key()}>
 					<div class="tn-sd-sh"><span>{side.label()}</span><span class="n">{names.len().to_string()}</span></div>
 					<div class="tn-sd-list" role="listbox" data-side={side.key()}
@@ -831,7 +852,7 @@ fn render_lists(
 						}), key = name.clone() {
 							<div key-scope=segments class="tn-sd-it" class:tp-press={phone} class:open={bar} role="option"
 								aria-selected="false" tabindex="-1" aria-label={title.clone()} aria-expanded={bar.to_string()}
-								title={if phone { String::new() } else { format!("{about}  ⌥↑ · ⌥↓") }}
+								title={if phone { String::new() } else { format!("{about}  {reorder}") }}
 								data-name={name.as_str()} data-at={at.to_string()}
 								on:click={move |doc: &mut Document, ev: &mut Event| {
 									if phone && doc.closest(ev.target, "button").is_none() {
@@ -868,7 +889,7 @@ fn render_lists(
 									<span class="tx"><span class="t">{title.clone()}</span><span class="v">{sample_text(name)}</span></span>
 									<button class="mv" tabindex="-1"
 										aria-label={stencil_i18n::tr!("prefs.segments.move_title_to_the_side_side", title = title.as_ref(), side = side.other().label().to_lowercase().as_str())}
-										title={format!("{}  ⌥{}", side.other().label(), if side == Side::Left { "→" } else { "←" })}
+										title={move_title.as_str()}
 										on:click={|doc: &mut Document, ev: &mut Event| {
 											ev.stop();
 											doc.emit(ev.current, SegRowAction::MoveSide(ev.current));

@@ -323,6 +323,8 @@ pub struct BrowseView {
 	pub root:           NodeId,
 	/// The table picker.
 	picker:             SelectHandle<ObjectId>,
+	/// The bindings last shown by the table picker.
+	shortcuts:          Weak<keymap::Keymap>,
 	/// The column tools (filters, sorting, columns, formats).
 	pub columns:        columns::ColumnsView,
 	/// The find & replace bar.
@@ -354,6 +356,26 @@ pub struct BrowseView {
 }
 
 impl BrowseView {
+	/// The table picker mounts once, outside the toolbar's retained patch.
+	fn sync_shortcuts(&mut self, ui: &mut Document) {
+		let current = Rc::downgrade(&keymap::current());
+		if self.shortcuts.ptr_eq(&current) {
+			return;
+		}
+		self.shortcuts = current;
+		let mut title = tr!("sqlite.browse.table_or_view_to_browse").into_owned();
+		let mut separator = "  ";
+		for chord in [Chord::PreviousTable, Chord::NextTable] {
+			let label = keys(chord);
+			if !label.is_empty() {
+				title.push_str(separator);
+				title.push_str(&label);
+				separator = " ";
+			}
+		}
+		ui.set_attr(self.picker.root(), "title", title);
+	}
+
 	fn parts<'a>(&self, doc: &'a Document) -> &'a BrowsePaneState {
 		doc.component_state::<BrowsePane>(self.root)
 			.expect("mounted data browser")
@@ -396,9 +418,13 @@ pub fn tab_mut(view: &mut SqliteView) -> Option<RefMut<'_, Tab>> {
 	view.browse.tab_mut()
 }
 
+fn keys(chord: Chord) -> String {
+	keymap::shown_label(&keymap::Action::Sqlite(keymap::SqliteChord::Browse(chord)))
+}
+
 /// A chord's tooltip: its label and keys (`Refresh  F5`).
 fn title(chord: Chord) -> String {
-	let keys = keymap::shown_label(&keymap::Action::Sqlite(keymap::SqliteChord::Browse(chord)));
+	let keys = keys(chord);
 	if keys.is_empty() {
 		chord.label().into_owned()
 	} else {
@@ -744,11 +770,6 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64) -> BrowseView {
 		}
 		true
 	});
-	ui.set_attr(
-		picker.root(),
-		"title",
-		format!("{}  ⌃⇞ ⌃⇟", tr!("sqlite.browse.table_or_view_to_browse")),
-	);
 	let goto = TextField::<()>::default()
 		.claim_submit(true)
 		.placeholder(tr!("sqlite.browse.go_to_row"))
@@ -765,9 +786,10 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64) -> BrowseView {
 	ui.set_attr(goto.input, "aria-label", tr!("sqlite.browse.go_to_row"));
 	ui.set_attr(goto.input, "spellcheck", "false");
 	let find = find::mount(ui, find_host, id);
-	BrowseView {
+	let mut browse = BrowseView {
 		root,
 		picker,
+		shortcuts: Weak::new(),
 		columns: columns::mount(ui, col_tools, col_bar, id),
 		find,
 		goto,
@@ -781,7 +803,9 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64) -> BrowseView {
 		editing: None,
 		adjust_rows: false,
 		rename: None,
-	}
+	};
+	browse.sync_shortcuts(ui);
+	browse
 }
 
 /// The LIKE escape the settings ask for (DB4S `filter_escape`).
@@ -1803,6 +1827,7 @@ fn sync_chrome(ui: &mut Document, view: &mut SqliteView, wanted: Vec<BrowseTab>)
 	let open = view.is_open();
 	let schema_seq = view.schema_seq;
 	let browse = &mut view.browse;
+	browse.sync_shortcuts(ui);
 	ui.memo::<BrowsePane, _>(browse.picker.root(), schema_seq, |ui, _| {
 		let options: Vec<SelectOption<ObjectId>> = view
 			.schema
@@ -2368,10 +2393,26 @@ fn cell_menu(app: &mut Tern, id: u64, p: Pos, x: f32, y: f32) {
 		&& tab.model.value(p.row, p.col - 1).is_some()
 		&& !tab.model.is_binary(p.row, p.col.saturating_sub(1));
 	drop(tab);
+	// Prefer a binding for Edit Cell itself. The sheet toggle also opens
+	// the current cell, but only while the sheet isn't already showing.
+	let edit = keymap::Action::Sqlite(keymap::SqliteChord::Browse(Chord::EditCell));
+	let sheet = crate::session::sqlite::Sheet::Cell;
+	let edit_keys = if keymap::current().keys(&edit).next().is_some()
+		|| app
+			.session
+			.pane(id)
+			.and_then(Pane::sqlite)
+			.and_then(|b| b.sheet)
+			== Some(sheet)
+	{
+		menus::action(&edit)
+	} else {
+		menus::action(&keymap::Action::Sqlite(keymap::SqliteChord::Sheet(sheet)))
+	};
 	let mut items = vec![
 		MenuItem::new(tr!("sqlite.browse.edit_cell"))
 			.lead(Icon::Pen)
-			.sub(crate::view::menus::glyphs("⌘E"))
+			.sub(edit_keys)
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| open_cell(app, id, p.row, p.col));
 			}),
@@ -2386,7 +2427,7 @@ fn cell_menu(app: &mut Tern, id: u64, p: Pos, x: f32, y: f32) {
 	items.extend([
 		MenuItem::new(tr!("sqlite.browse.copy"))
 			.lead(Icon::Copy)
-			.sub(crate::view::menus::glyphs("⌘C"))
+			.sub(menus::keycaps(crate::view::commands::Command::Copy))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| {
 					copy_as(app, id, clipboard::Copy::Plain);
@@ -2399,7 +2440,6 @@ fn cell_menu(app: &mut Tern, id: u64, p: Pos, x: f32, y: f32) {
 		items.push(
 			MenuItem::new(tr!("sqlite.browse.paste"))
 				.lead(Icon::Clipboard)
-				.sub(crate::view::menus::glyphs("⌘V"))
 				.on_click(move |doc: &mut Document| {
 					crate::view::defer(doc, move |app| {
 						app.input.paste = Some(crate::view::Paste::Pane);

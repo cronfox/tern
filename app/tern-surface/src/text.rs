@@ -565,9 +565,7 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 		ui.style(el).text(P::Color, color);
 	}
 	if classes.contains(&"key") && is_key_id(&span.t) {
-		// A key id (`ctrl+r`, `shift+enter`) reads as its platform keycap
-		// (`⌃R`).
-		let cap: String = span.t.split('+').map(stencil_kit::keycap).collect();
+		let cap = stencil_kit::named_chord(&span.t.split('+').collect::<Vec<_>>());
 		ui.set_attr(el, "title", span.t.clone());
 		ui.append_text(el, &cap);
 	} else if classes.contains(&"path") {
@@ -974,6 +972,18 @@ mod tests {
 
 	fn span(t: &str, s: &str) -> Span {
 		Span { t: t.into(), s: s.into(), ..Span::default() }
+	}
+
+	#[test]
+	fn inline_shortcut_keeps_the_chord_readable_in_plain_text() {
+		let mut doc = Document::new();
+		let body = doc.body();
+		append(&mut doc, body, &[span("ctrl+r", "key")]);
+		let expected = match Keymap::HOST {
+			Keymap::Pc => "Ctrl+R",
+			Keymap::Apple => "⌃R",
+		};
+		assert_eq!(doc.text_content(body), expected);
 	}
 
 	#[test]

@@ -3020,6 +3020,9 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	let name = file.name().to_owned();
 	let at = line.map_or_default(|l| format!(":{l}"));
 	set_targets(app, vec![(file, line, col)]);
+	let split_key: Shortcut = "cmd+enter".parse().expect("palette chords parse");
+	let split_press = stencil_ui::KeyPress::new(split_key.key, split_key.mods);
+	let show_split_key = palette_chord_action(&split_press).is_none();
 	[
 		(
 			false,
@@ -3045,8 +3048,8 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 		} else {
 			stencil_i18n::tr!("core.palette.new_file").into_owned()
 		},
-		keys: if split {
-			vec!["⌘".into(), "↵".into()]
+		keys: if split && show_split_key {
+			super::keymap::caps(std::slice::from_ref(&split_key))
 		} else {
 			Vec::new()
 		},
@@ -3481,10 +3484,9 @@ pub(super) fn ctrl_key(ev: &Event) -> bool {
 	held.ctrl && !held.meta && !held.alt
 }
 
-fn palette_chord_action(ev: &Event) -> Option<super::keymap::Action> {
-	let press = ev.key_press()?;
+fn palette_chord_action(press: &stencil_ui::KeyPress) -> Option<super::keymap::Action> {
 	let keymap = super::keymap::current();
-	for shortcut in Shortcut::pressed(&press) {
+	for shortcut in Shortcut::pressed(press) {
 		for action in keymap.get(&[shortcut]) {
 			if matches!(
 				action,
@@ -3505,7 +3507,7 @@ fn palette_chord_action(ev: &Event) -> Option<super::keymap::Action> {
 
 /// Handles scope cycling, command-prefix backtracking and session shortcuts.
 fn palette_key(doc: &mut Document, ev: &mut Event, handle: PaletteHandle) -> bool {
-	if let Some(action) = palette_chord_action(ev) {
+	if let Some(action) = ev.key_press().as_ref().and_then(palette_chord_action) {
 		crate::view::defer(doc, move |app| super::keys::run(app, action));
 		return true;
 	}

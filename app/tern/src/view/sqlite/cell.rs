@@ -86,7 +86,11 @@ use crate::{
 		sqlite::{Area, Sheet, SqliteBlock},
 	},
 	settings::sqlite::SqliteSettings,
-	view::{Tern, keymap::sqlite::cell::Key as Chord},
+	view::{
+		Tern,
+		keymap::{self, SqliteChord, sqlite::cell::Key as Chord},
+		menus,
+	},
 };
 
 /// The editor slot of the sheet's code, hex and image views
@@ -453,7 +457,8 @@ impl CellPaneProps<'_> {
 		} else {
 			("Insert", "Typing inserts; click (or press Insert) to overwrite instead")
 		};
-		let kbds = Kbds::default().keys(&["⌘", "⏎"]);
+		let apply = keymap::Action::Sqlite(SqliteChord::Cell(Chord::Apply));
+		let kbds = Kbds::default().keys(&keymap::shown_caps(&apply));
 		let mut bar = NodeId::default();
 		let mut mode_button = NodeId::default();
 		let mut tools = NodeId::default();
@@ -1490,7 +1495,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	let command = |label: &str, icon: Icon, keys: &str, cmd: stencil_ui::EditCommand| {
 		MenuItem::new(label)
 			.lead(icon)
-			.sub(crate::view::menus::glyphs(keys))
+			.sub(menus::spelled(keys))
 			.on_click(move |doc: &mut Document| code.command(doc, cmd))
 	};
 	let mut items = Vec::new();
@@ -1498,7 +1503,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 		items.push(command(
 			&tr!("sqlite.execute.cut"),
 			Icon::Scissors,
-			"⌘X",
+			"cmd+x",
 			stencil_ui::EditCommand::Cut,
 		));
 	}
@@ -1506,7 +1511,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 		items.push(command(
 			&tr!("sqlite.cell.copy"),
 			Icon::Copy,
-			"⌘C",
+			"cmd+c",
 			stencil_ui::EditCommand::Copy,
 		));
 	}
@@ -1514,7 +1519,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 		items.push(
 			MenuItem::new(tr!("sqlite.cell.paste"))
 				.lead(Icon::Clipboard)
-				.sub(crate::view::menus::glyphs("⌘V"))
+				.sub(menus::spelled("cmd+v"))
 				.on_click(|doc: &mut Document| {
 					crate::view::defer(doc, |app| {
 						app.input.paste = Some(crate::view::Paste::Text);
@@ -1525,7 +1530,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	items.push(command(
 		&tr!("sqlite.cell.select_all"),
 		Icon::Selection,
-		"⌘A",
+		"cmd+a",
 		stencil_ui::EditCommand::SelectAll,
 	));
 	crate::view::menus::open_at(app, x, y, items);
@@ -1543,7 +1548,7 @@ fn hex_menu(app: &mut Tern, id: u64, x: f32, y: f32) {
 		items.push(
 			MenuItem::new(tr!("sqlite.cell.copy"))
 				.lead(Icon::Copy)
-				.sub(crate::view::menus::glyphs("⌘C"))
+				.sub(menus::spelled("cmd+c"))
 				.on_click(move |doc: &mut Document| {
 					crate::view::defer(doc, move |app| hex::copy_selection(app, id))
 				}),
@@ -1562,7 +1567,7 @@ fn hex_menu(app: &mut Tern, id: u64, x: f32, y: f32) {
 		}),
 		MenuItem::new(tr!("sqlite.cell.select_all"))
 			.lead(Icon::Selection)
-			.sub(crate::view::menus::glyphs("⌘A"))
+			.sub(menus::spelled("cmd+a"))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| hex::select_all(app, id))
 			}),

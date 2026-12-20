@@ -164,7 +164,7 @@
 
 mod git;
 
-use std::rc::Rc;
+use std::{borrow::Cow, cell::LazyCell, rc::Rc};
 
 use stencil_code::{Mode, keys::Chord as CodeChord};
 use stencil_editor::markdown::keys::Chord as MarkdownChord;
@@ -528,6 +528,22 @@ const fn is_tern(action: &Action) -> bool {
 /// applies nowhere.
 fn applies(app: &Tern, action: &Action) -> bool {
 	applies_at(app, &Here::new(app), action)
+}
+
+/// A shortcut for a visible control whose keys are shared with other actions.
+/// Skip bindings an earlier action takes here. The control can still show
+/// its own key while disabled (for example, Execute before any SQL is typed).
+pub(super) fn available_caps(app: &Tern, action: &Action) -> Vec<Cow<'static, str>> {
+	let map = keymap::current();
+	let here = LazyCell::new(|| Here::new(app));
+	map.keys(action)
+		.find(|keys| {
+			map.get(keys)
+				.iter()
+				.take_while(|&other| other != action)
+				.all(|other| !applies_at(app, &here, other))
+		})
+		.map_or_default(keymap::caps)
 }
 
 /// Where focus is, as [`applies`] reads it for every action it is asked
@@ -1848,6 +1864,27 @@ mod tests {
 			..Default::default()
 		};
 		Keymap::new(&settings, &[]).0
+	}
+
+	#[test]
+	fn shortcut_hints_skip_keys_taken_by_an_earlier_action_in_this_view() {
+		use crate::settings::{Binding, Settings};
+
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings {
+			keybinds: [
+				("f6".into(), Binding::Many(vec!["palette".into(), "new_tab".into()])),
+				("f7".into(), Binding::Many(vec!["editor.undo".into(), "new_tab".into()])),
+			]
+			.into(),
+			..Settings::default()
+		};
+		let mut app =
+			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
+		apply(&mut app);
+		let new_tab = Action::Run(Command::NewTab);
+		assert_eq!(available_caps(&app, &new_tab), ["F7"]);
+		assert_eq!(resolve(&app, &press(Key::F(7), false)), Some(Resolved::Run(new_tab)));
 	}
 
 	#[test]

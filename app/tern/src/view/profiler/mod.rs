@@ -393,6 +393,7 @@ struct Labels {
 struct PaneProps {
 	id:          u64,
 	labels:      Labels,
+	keymap:      Option<Rc<super::keymap::Keymap>>,
 	zoom:        f32,
 	process:     String,
 	pid:         u32,
@@ -474,6 +475,13 @@ impl RetainedComponent for ProfilerPane {
 			.use_context::<ShellMode>(root)
 			.is_some_and(|mode| mode.phone);
 		let foot = p.foot.as_ref();
+		let copy_keys = foot.map_or_default(|_| super::commands::Command::Copy.keys());
+		let copy_name = tr!("widgets.profiler_input.copy_name");
+		let copy_title = if copy_keys.is_empty() {
+			copy_name
+		} else {
+			Cow::Owned(format!("{copy_name}  {}", super::keymap::label(&copy_keys)))
+		};
 		let aria = tr!("widgets.profiler.flame_graph");
 		let (mut canvas, mut tip, mut find, mut table_slot) = (None, None, None, None);
 		ui!(patch doc, root =>
@@ -618,9 +626,10 @@ impl RetainedComponent for ProfilerPane {
 						on:click={ProfilerAction::ZoomSelected}>
 						{tr!("widgets.profiler.zoom")}<Kbds keys={&["⏎"]}/>
 					</button>
-					<button class="btn sm quiet" title={tr!("widgets.profiler.copy_its_name_c")}
+					<button class="btn sm quiet" title={copy_title}
 						on:click={ProfilerAction::Copy}>
-						{tr!("widgets.profiler.copy")}<Kbds keys={&["⌘", "C"]}/>
+						{tr!("widgets.profiler.copy")}
+						if !copy_keys.is_empty() { <Kbds keys={&copy_keys}/> }
 					</button>
 				</div>
 				<div class="fl-ph-foot">
@@ -1704,7 +1713,12 @@ fn sync_view(
 		.expect("mounted profile pane")
 		.props;
 	let searching = !view.query.is_empty();
+	let keymap = super::keymap::current();
 	if old.labels == labels
+		&& old
+			.keymap
+			.as_ref()
+			.is_some_and(|old| Rc::ptr_eq(old, &keymap))
 		&& old.show == view.show
 		&& old.zoom == zoom
 		&& old.process == block.process
@@ -1723,6 +1737,7 @@ fn sync_view(
 	let props = PaneProps {
 		id: view.id,
 		labels,
+		keymap: Some(keymap),
 		zoom,
 		process: block.process.clone(),
 		pid: block.pid,

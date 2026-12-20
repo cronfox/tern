@@ -31,7 +31,7 @@ use crate::{
 	kinds::{
 		chips,
 		effort::{self, Glyph},
-		picker::{disabled, keys_title, level_of},
+		picker::{disabled, level_of},
 	},
 	props::Props,
 	view::{Cx, State},
@@ -307,18 +307,23 @@ pub fn draw(ui: &mut Document, lv: &mut Level, p: Option<Props<'_>>) {
 	lv.frozen = reason.is_some();
 	ui.toggle_class(lv.el, "dis", lv.frozen);
 	ui.set_attr(lv.track, "aria-disabled", if lv.frozen { "true" } else { "false" });
-	let keys: Vec<String> = p
-		.arr("keys")
-		.iter()
-		.filter_map(Value::as_str)
-		.map(str::to_owned)
-		.collect();
-	// The tooltip: why it is frozen, else the keys that step it.
+	// The two directions are alternatives, not a chord (←→, not ←+→).
 	let title = match reason {
 		Some(r) if !r.is_empty() => r,
 		Some(_) => format!("{label} is unavailable"),
-		None if keys.is_empty() => label.to_owned(),
-		None => format!("{label}  {}", keys_title(&keys)),
+		None => {
+			let keys: String = p
+				.arr("keys")
+				.iter()
+				.filter_map(Value::as_str)
+				.map(stencil_kit::keycap)
+				.collect();
+			if keys.is_empty() {
+				label.to_owned()
+			} else {
+				format!("{label}  {keys}")
+			}
+		},
 	};
 	ui.set_attr(lv.track, "title", title);
 	if !lv.drag {

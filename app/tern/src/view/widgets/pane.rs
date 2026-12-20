@@ -115,7 +115,7 @@ pub fn facts(app: &Tern, was: Option<&Facts>) -> Facts {
 	}) {
 		let (id, view) = view;
 		if let Some(image) = view.image_facts(&app.ui) {
-			return image_facts(id, &image);
+			return image_facts(&app.ui, id, &image);
 		}
 		if let Some(model) = view.model_facts(&app.ui) {
 			return model_facts(id, &model);
@@ -167,10 +167,19 @@ pub fn facts(app: &Tern, was: Option<&Facts>) -> Facts {
 
 /// An image block's facts: format and file size, the pixel under the
 /// pointer (or the frame), dimensions and zoom.
-fn image_facts(pane: u64, facts: &stencil_editor::ImageFacts) -> Facts {
-	let (text, title) = match (facts.readout(), facts.frame) {
-		(Some(readout), _) => (readout, "Pixel under the pointer  ⇧⌘C copies its color"),
-		(None, Some((at, of))) => (
+fn image_facts(doc: &stencil_ui::Document, pane: u64, facts: &stencil_editor::ImageFacts) -> Facts {
+	let line = match (facts.readout(), facts.frame) {
+		(Some(readout), _) => {
+			let chord: stencil_ui::Shortcut = "shift+cmd+c".parse().expect("image chord parses");
+			let press = stencil_ui::KeyPress::new(chord.key, chord.mods);
+			if crate::view::keys::kept_in_file(doc, doc.root(), &press) {
+				Line::new(readout, "Pixel under the pointer")
+			} else {
+				let keys = crate::view::keymap::label(&crate::view::keymap::caps(&[chord]));
+				Line::new(readout, format!("Pixel under the pointer  {keys} copies its color"))
+			}
+		},
+		(None, Some((at, of))) => Line::new(
 			tr!(
 				"widgets.pane.frame",
 				at = stencil_i18n::Arg::display(&at),
@@ -178,7 +187,7 @@ fn image_facts(pane: u64, facts: &stencil_editor::ImageFacts) -> Facts {
 			),
 			"Frame",
 		),
-		(None, None) => (String::new(), ""),
+		(None, None) => Line::default(),
 	};
 	Facts {
 		pane,
@@ -188,7 +197,7 @@ fn image_facts(pane: u64, facts: &stencil_editor::ImageFacts) -> Facts {
 		),
 		git: None,
 		// The readout follows the pointer: it never morphs.
-		run: Run { line: Line::new(text, title), tone: None, live: false, snap: true },
+		run: Run { line, tone: None, live: false, snap: true },
 		lines: Line::new(format!("{} × {}", facts.width, facts.height), "Dimensions"),
 		size: Line::new(format!("{:.0}%", facts.zoom), "Zoom"),
 	}

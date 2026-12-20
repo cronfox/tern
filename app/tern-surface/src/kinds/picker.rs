@@ -1548,15 +1548,14 @@ fn keycaps(ui: &mut Document, parent: NodeId, keys: &[String]) {
 	}
 	let wrap = el(ui, parent, Tag::Span, "kbds");
 	ui.set_attr(wrap, "aria-hidden", "true");
-	let names: Vec<&str> = keys.iter().map(String::as_str).collect();
 	stencil_kit::Kbds::default()
-		.named_keys(&names)
+		.named_keys(keys)
 		.mount_into(ui, wrap);
 }
 
-/// Keycaps as tooltip text (`⌥⏎`).
+/// Keycaps as tooltip text (`⌥⏎` or `Alt+Enter`).
 pub(crate) fn keys_title(keys: &[String]) -> String {
-	keys.iter().map(|k| stencil_kit::keycap(k)).collect()
+	stencil_kit::named_chord(keys)
 }
 
 /// `n` with thousands separators (`1,604`).

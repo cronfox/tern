@@ -9,7 +9,7 @@
 //! (`Alt+F1`), Export / Produce File (`Shift+E`), Load C Header (`Ctrl+F9`),
 //! Run Script (`Alt+F7`), Bookmarks (`Alt+M` / `Ctrl+M`), Local Variable Type &
 //! Comment, Stack Variable Rename & Type, Rename Register (`V`), Change SP
-//! Delta (`Alt+K`), and Force Call Type.
+//! Delta, and Force Call Type.
 
 use stencil_disasm::{
 	DataKind, DisasmOp, EvalExprResult, ExportKind, LocalVarInfo, OperandRepr, SearchKind,
@@ -19,13 +19,16 @@ use stencil_hash::{HashMap, HashSet};
 use stencil_kit::ToastLevel;
 use stencil_ui::{Document, Key, KeyPress, NodeId, RetainedComponent, Tag, ui};
 
-use super::{ActiveModal, BackendPhase, DisasmView, PendingKind};
+use super::{ActiveModal, BackendPhase, DisasmView, PendingKind, chord_label};
 use crate::{
 	session::{
 		Pane,
 		disasm::{Bookmark, DisasmBlock},
 	},
-	view::Tern,
+	view::{
+		Tern,
+		keymap::{self, DisasmChord},
+	},
 };
 
 /// Maximum number of candidate rows shown in Jump Anywhere.
@@ -94,7 +97,7 @@ enum CalcGrid {
 enum HeadExtra {
 	None,
 	Xrefs { to_n: usize, from_n: usize, show_from: bool },
-	Comment { badge: &'static str, show_toggle: bool, repeatable: bool },
+	Comment { badge: String, show_toggle: bool, repeatable: bool },
 	Search { kind: SearchKind, backward: bool },
 }
 
@@ -153,7 +156,7 @@ enum ModalBody {
 
 #[derive(Clone)]
 struct ModalFoot {
-	hint:         Option<&'static str>,
+	hint:         Option<String>,
 	cancel_label: &'static str,
 	preview_btn:  bool,
 	apply_label:  &'static str,
@@ -167,7 +170,7 @@ struct ModalSpec {
 	wide:            bool,
 	title:           String,
 	sub:             Option<String>,
-	kbd:             Option<&'static str>,
+	kbd:             Option<String>,
 	head_extra:      HeadExtra,
 	warn:            Option<&'static str>,
 	info:            Option<String>,
@@ -252,7 +255,7 @@ impl RetainedComponent for ModalCard {
 						if let Some(sub) = &spec.sub {
 							<span class="da-modal-sub mono">{sub.clone()}</span>
 						}
-						if let Some(kbd) = spec.kbd {
+						if let Some(kbd) = spec.kbd.as_deref().filter(|keys| !keys.is_empty()) {
 							<span class="da-modal-kbd">{kbd}</span>
 						}
 						match &spec.head_extra {
@@ -267,7 +270,7 @@ impl RetainedComponent for ModalCard {
 							},
 							HeadExtra::Comment { badge, show_toggle, repeatable } => {
 								<div class="da-modal-toggles">
-									<span class="da-modal-tag">{*badge}</span>
+									<span class="da-modal-tag">{badge.as_str()}</span>
 									if *show_toggle {
 										<button class="btn sm da-modal-toggle" class:on={*repeatable}
 											on:click={ModalAct::ToggleCommentRepeatable}>{"Repeatable"}</button>
@@ -590,7 +593,7 @@ impl RetainedComponent for ModalCard {
 					}
 					if let Some(foot) = &spec.foot {
 						<div class="da-modal-foot">
-							if let Some(hint) = foot.hint {
+							if let Some(hint) = foot.hint.as_deref() {
 								<span class="da-modal-hint">{hint}</span>
 								<span class="da-modal-sp"/>
 							}
@@ -647,13 +650,16 @@ pub fn mount(ui: &mut Document, root: NodeId, id: u64) {
 pub fn sync(ui: &mut Document, view: &DisasmView, block: &DisasmBlock) {
 	let slot = super::modal_slot(ui, view.root);
 	let open = !matches!(view.modal, ActiveModal::None);
-	let revision = open.then_some((
-		view.modal_rev,
-		view.modal_input_seq,
-		view.inspector.rev,
-		view.sidebar.rev,
-		view.pseudo.rev,
-	));
+	let revision = open.then(|| {
+		(
+			view.modal_rev,
+			view.modal_input_seq,
+			view.inspector.rev,
+			view.sidebar.rev,
+			view.pseudo.rev,
+			std::rc::Rc::as_ptr(&keymap::current()).addr(),
+		)
+	});
 	ui!(retain ui, slot =>
 		<div class="da-modal-host" memo={revision}>
 			for key in open.then(|| modal_key(&view.modal)).into_iter(), key = key.clone() {
@@ -1146,7 +1152,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: String::from("Jump anywhere"),
 				sub: None,
-				kbd: Some("G"),
+				kbd: Some(chord_label(DisasmChord::Jump)),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
@@ -1287,11 +1293,10 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				rows: if *is_local_type { "6" } else { "3" },
 			},
 			foot: Some(ModalFoot {
-				hint:         Some(if *is_local_type {
-					"⌘⏎ apply"
-				} else {
-					"⏎ apply"
-				}),
+				hint:         Some(format!(
+					"{} apply",
+					keymap::chord_label(if *is_local_type { "cmd+enter" } else { "enter" })
+				)),
 				cancel_label: "Cancel",
 				preview_btn:  false,
 				apply_label:  "Apply",
@@ -1446,7 +1451,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: String::from("Expression calculator"),
 				sub: None,
-				kbd: Some("?"),
+				kbd: Some(String::from("?")),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
@@ -1455,7 +1460,10 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 					grid,
 				},
 				foot: Some(ModalFoot {
-					hint:         Some("Click any value to copy · ⌘⏎ jump"),
+					hint:         Some(format!(
+						"Click any value to copy · {} jump",
+						keymap::chord_label("cmd+enter")
+					)),
 					cancel_label: "Close",
 					preview_btn:  false,
 					apply_label:  "Jump to Result",
@@ -1490,7 +1498,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: format!("Structure offset · {} (op {op_index})", view.fmt_ea(*ea)),
 				sub: None,
-				kbd: Some("T"),
+				kbd: Some(chord_label(DisasmChord::OpStructOffset)),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
@@ -1538,7 +1546,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: format!("Declare struct variable · {}", view.fmt_ea(*ea)),
 				sub: None,
-				kbd: Some("⌥Q"),
+				kbd: Some(chord_label(DisasmChord::DeclareStructVar)),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
@@ -1577,7 +1585,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: format!("Symbolic enum constant · {} (op {op_index})", view.fmt_ea(*ea)),
 				sub: None,
-				kbd: Some("M"),
+				kbd: Some(String::from("M")),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
@@ -1604,7 +1612,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: true,
 			title: format!("Edit function · {}", view.fmt_ea(*ea)),
 			sub: None,
-			kbd: Some("⌥P"),
+			kbd: Some(chord_label(DisasmChord::EditFunction)),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1733,7 +1741,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: format!("Make array · {}", view.fmt_ea(*ea)),
 			sub: None,
-			kbd: Some("*"),
+			kbd: Some(String::from("*")),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1781,7 +1789,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: false,
 				title: format!("Map local variable · {src_name}"),
 				sub: None,
-				kbd: Some("="),
+				kbd: Some(String::from("=")),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: Some(format!(
@@ -1816,7 +1824,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: format!("Manual operand · {} (op {op_index})", view.fmt_ea(*ea)),
 			sub: None,
-			kbd: Some("⌥F1"),
+			kbd: Some(keymap::chord_label("alt+f1")),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1846,7 +1854,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: true,
 			title: String::from("Produce / Export file"),
 			sub: None,
-			kbd: Some("⇧E"),
+			kbd: Some(chord_label(DisasmChord::ExportFile)),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1870,7 +1878,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: String::from("Load C header file"),
 			sub: None,
-			kbd: Some("⌃F9"),
+			kbd: Some(chord_label(DisasmChord::LoadHeader)),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1900,7 +1908,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: String::from("Run script file"),
 			sub: None,
-			kbd: Some("⌥F7"),
+			kbd: Some(chord_label(DisasmChord::RunScript)),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1930,7 +1938,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: format!("Bookmark · {}", view.fmt_ea(*ea)),
 			sub: None,
-			kbd: Some("⌥M"),
+			kbd: Some(keymap::chord_label("alt+m")),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -1958,9 +1966,12 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 		ActiveModal::JumpBookmark { query, selected } => {
 			let items = filtered_bookmarks(view, block, query);
 			let empty_msg = if block.bookmarks.is_empty() {
-				"No bookmarks saved (press Alt+M to mark an address)"
+				format!(
+					"No bookmarks saved (press {} to mark an address)",
+					keymap::chord_label("alt+m")
+				)
 			} else {
-				"No matching bookmarks"
+				String::from("No matching bookmarks")
 			};
 			let rows = items
 				.iter()
@@ -1984,14 +1995,14 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 				wide: true,
 				title: String::from("Jump to bookmark"),
 				sub: None,
-				kbd: Some("⌃M"),
+				kbd: Some(chord_label(DisasmChord::JumpBookmark)),
 				head_extra: HeadExtra::None,
 				warn: None,
 				info: None,
 				body: ModalBody::FilterList {
 					ph:   "Filter bookmarks by description or address…",
 					mono: false,
-					list: make_list(rows, *selected, RowKind::Plain, Some(String::from(empty_msg))),
+					list: make_list(rows, *selected, RowKind::Plain, Some(empty_msg)),
 				},
 				foot: None,
 				init_primary: query.clone(),
@@ -2126,7 +2137,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: String::from("Rename register"),
 			sub: Some(view.fmt_ea(*func_ea)),
-			kbd: Some("V"),
+			kbd: Some(String::from("V")),
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -2155,7 +2166,7 @@ fn build_modal_spec(view: &DisasmView, block: &DisasmBlock, key: String) -> Moda
 			wide: false,
 			title: format!("Change SP delta · {}", view.fmt_ea(*ea)),
 			sub: Some(view.fmt_ea(*func_ea)),
-			kbd: Some("⌥K"),
+			kbd: None,
 			head_extra: HeadExtra::None,
 			warn: None,
 			info: None,
@@ -2426,15 +2437,22 @@ fn toggle_xref_dir(app: &mut Tern, id: u64) {
 // 5. Comment (`;` / `:` / `I` / `Shift+I` / `/`)
 // ---------------------------------------------------------------------------
 
-fn comment_slot_label(kind: Option<&str>, repeatable: bool) -> &'static str {
+fn comment_slot_label(kind: Option<&str>, repeatable: bool) -> String {
 	match kind {
-		Some("anterior") => "Anterior (I)",
-		Some("posterior") => "Posterior (Shift+I)",
-		Some("pseudo") => "Pseudocode (/)",
-		Some("repeatable") => "Repeatable (;)",
-		Some("regular") => "Regular (:)",
-		_ if repeatable => "Repeatable (;)",
-		_ => "Regular (:)",
+		Some("anterior") => String::from("Anterior (I)"),
+		Some("posterior") => {
+			let keys = chord_label(DisasmChord::PosteriorComment);
+			if keys.is_empty() {
+				String::from("Posterior")
+			} else {
+				format!("Posterior ({keys})")
+			}
+		},
+		Some("pseudo") => String::from("Pseudocode (/)"),
+		Some("repeatable") => String::from("Repeatable (;)"),
+		Some("regular") => String::from("Regular (:)"),
+		_ if repeatable => String::from("Repeatable (;)"),
+		_ => String::from("Regular (:)"),
 	}
 }
 
@@ -2454,7 +2472,12 @@ fn search_status_text(searching: bool, count: usize) -> String {
 	if searching {
 		String::from("Searching…")
 	} else if count == 0 {
-		String::from("Press Enter to search · Ctrl+T repeats last search")
+		let repeat = chord_label(DisasmChord::FindNext);
+		if repeat.is_empty() {
+			String::from("Press Enter to search")
+		} else {
+			format!("Press Enter to search · {repeat} repeats last search")
+		}
 	} else if count == 1 {
 		String::from("1 match")
 	} else {

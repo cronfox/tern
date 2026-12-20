@@ -1609,18 +1609,9 @@ impl Command {
 		}
 		match self {
 			Self::BroadcastInput => super::broadcast::available(app),
-			// The outline and the forms edit the text in place.
-			Self::Save | Self::SaveAs | Self::Revert => file.is_some_and(|b| {
-				b.mode.is_text()
-					|| (b.kind.is_text()
-						&& matches!(
-							b.mode,
-							stencil_code::Mode::Outline
-								| stencil_code::Mode::Form
-								| stencil_code::Mode::Packages
-								| stencil_code::Mode::Rules
-						))
-			}),
+			Self::Save | Self::SaveAs | Self::Revert => {
+				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
+			},
 			Self::GoToLine
 			| Self::ReopenWithEncoding
 			| Self::FormatDocument

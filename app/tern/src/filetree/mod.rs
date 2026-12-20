@@ -44,9 +44,6 @@ use crate::session::{
 const KEPT_ROOTS: usize = 8;
 /// Most rows ⌥→ opens at once.
 pub const DEEP_LIMIT: usize = 10_000;
-/// The toast (headline, detail) ⌥→ shows when it stops at [`DEEP_LIMIT`].
-pub const DEEP_STOPPED: (&str, &str) =
-	("Opened 10,000 rows — stopped", "⌥→ opens folders up to 10,000 rows at a time");
 /// Most filter results shown.
 pub const MATCH_CAP: usize = 5_000;
 /// Longest run of listings spliced into the rows one at a time. Each splice
@@ -54,6 +51,12 @@ pub const MATCH_CAP: usize = 5_000;
 /// cascade, a watcher storm) merges all its listings and rebuilds the rows
 /// once ([`apply_run`]).
 const SPLICED_RUN: usize = 4;
+
+/// The toast (headline, detail) ⌥→ shows when it stops at [`DEEP_LIMIT`].
+pub(crate) fn deep_stopped() -> (&'static str, String) {
+	let keys = crate::view::keymap::chord_label("alt+right");
+	("Opened 10,000 rows — stopped", format!("{keys} opens folders up to 10,000 rows at a time"))
+}
 
 /// The Files pane's tabs: the file tree, the repository's working-tree
 /// changes and its refs (the last two only while the pane follows a git
@@ -1239,13 +1242,8 @@ fn listed(
 		let before = root.deep.1;
 		root.deep.1 = before.saturating_sub(root.tree.kids(node).len());
 		if before > 0 && root.deep.1 == 0 {
-			let (text, sub) = DEEP_STOPPED;
-			effects.push(Effect::Toast {
-				text:  text.to_owned(),
-				sub:   sub.to_owned(),
-				error: false,
-				undo:  false,
-			});
+			let (text, sub) = deep_stopped();
+			effects.push(Effect::Toast { text: text.to_owned(), sub, error: false, undo: false });
 		}
 	}
 	for j in 0..root.tree.kids(node).len() {

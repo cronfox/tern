@@ -34,8 +34,6 @@ local PHONE_ROW_HEIGHT = 56
 local PROJECTED_ROWS = 500
 local STEPS = table.freeze({ "up", "down", "home", "end", "pageup", "pagedown" })
 local FILTER_KEYS = table.freeze({ down = "table", enter = "table", escape = "clear" })
-local QUIT_KEYS = table.freeze({ "⌫" })
-local FORCE_KEYS = table.freeze({ "⌘", "⌫" })
 local SWIPE = table.freeze({ left = "quit", reveal = table.freeze({ left = 160 }), commit = 0.6 })
 local CLOSE = table.freeze({ left = "quit", reveal = table.freeze({ left = 160 }), commit = 0.6, open = false })
 
@@ -1756,7 +1754,7 @@ local function foot(top, f)
 			end,
 		},
 	}, nil, labels.quit)
-	kit.kbds(quit, "k", QUIT_KEYS)
+	kit.kbds(quit, "k", labels.quitKeys)
 	local force = kit.button(box, "force", {
 		class = "btn sm quiet pr-danger",
 		title = labels.forceQuitTitle,
@@ -1766,7 +1764,7 @@ local function foot(top, f)
 			end,
 		},
 	}, nil, labels.forceQuit)
-	kit.kbds(force, "k", FORCE_KEYS)
+	kit.kbds(force, "k", labels.forceQuitKeys)
 end
 
 local function pill(top, f)

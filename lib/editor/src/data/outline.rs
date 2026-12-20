@@ -1141,6 +1141,11 @@ impl OutlineView {
 		self.foot(doc);
 	}
 
+	/// Refreshes the legend's host-provided mode shortcut.
+	pub(crate) fn refresh_keys(&self, doc: &mut Document) {
+		replace_children(doc, self.foot_keys, legend);
+	}
+
 	/// The foot line: an edit's error, the selection's problem or schema
 	/// description, else the keys.
 	fn foot(&self, doc: &mut Document) {
@@ -2034,14 +2039,20 @@ fn hint_label(hint: &str) -> std::borrow::Cow<'static, str> {
 /// The foot's key legend: the keys nobody guesses.
 fn legend(doc: &mut Document, foot: El) {
 	for (keys, label) in [
-		("⏎", tr!("data_outline.legend_edit")),
-		("⇥", tr!("data_outline.legend_next")),
-		("⌘↑↓", tr!("data_outline.legend_reorder")),
-		("⌘D", tr!("data_outline.legend_duplicate")),
-		("⌥⏎", tr!("data_outline.legend_comment")),
-		("⇧⌘C", tr!("data_outline.legend_copy_path")),
-		("⌘E", tr!("data_outline.legend_source")),
+		(stencil_kit::keycap("enter"), tr!("data_outline.legend_edit")),
+		(stencil_kit::keycap("tab"), tr!("data_outline.legend_next")),
+		(stencil_kit::primary_chord("↑↓"), tr!("data_outline.legend_reorder")),
+		(stencil_kit::primary_chord("D"), tr!("data_outline.legend_duplicate")),
+		(stencil_kit::named_chord(&["alt", "enter"]), tr!("data_outline.legend_comment")),
+		(
+			stencil_kit::named_chord(handlers::copy_path_keys(doc, foot)),
+			tr!("data_outline.legend_copy_path"),
+		),
+		(crate::host::policy_mode_keys(doc, foot).to_owned(), tr!("data_outline.legend_source")),
 	] {
+		if keys.is_empty() {
+			continue;
+		}
 		let k = doc.create(Tag::Span);
 		doc.append(foot, k);
 		ui!(patch doc, k => <span class="ed-dt-key"><span class="kc">{keys}</span><span>{label}</span></span>);

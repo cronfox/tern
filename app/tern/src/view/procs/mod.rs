@@ -744,6 +744,8 @@ fn col_label(column: Column) -> std::borrow::Cow<'static, str> {
 /// (the window's settings follow with every sync).
 fn labels() -> Json {
 	let d = |s: &'static str| s;
+	let quit = super::keymap::chord_label("backspace");
+	let force_quit = super::keymap::chord_label("cmd+backspace");
 	let columns: Vec<Json> = Column::ALL
 		.into_iter()
 		.map(|column| {
@@ -776,9 +778,11 @@ fn labels() -> Json {
 			"profile": tr!("widgets.procs.profile"),
 			"profileTitle": tr!("widgets.procs.sample_its_call_stacks_into_a_flame_graph"),
 			"quit": tr!("widgets.procs.quit_2"),
-			"quitTitle": tr!("widgets.procs.quit"),
+			"quitTitle": format!("{}  {quit}", tr!("widgets.procs.quit_3")),
+			"quitKeys": stencil_kit::written_caps(&quit),
 			"forceQuit": tr!("widgets.procs.force_quit_2"),
-			"forceQuitTitle": tr!("widgets.procs.force_quit"),
+			"forceQuitTitle": format!("{}  {force_quit}", tr!("widgets.procs.force_quit_3")),
+			"forceQuitKeys": stencil_kit::written_caps(&force_quit),
 			"stop": tr!("widgets.procs.stop"),
 			"continue": tr!("widgets.procs.continue"),
 			"stopTitle": tr!("widgets.procs.pause_the_processes_sigstop"),
@@ -1864,7 +1868,7 @@ fn row_menu(app: &mut Tern, id: u64, v: &Json, x: f32, y: f32) {
 			tr!("widgets.procs.quit_processes")
 		})
 		.lead(Icon::X)
-		.sub(crate::view::menus::glyphs("⌫"))
+		.sub(menus::spelled("backspace"))
 		.on_click({
 			let targets = targets.clone();
 			let helpers = helpers.clone();
@@ -1880,7 +1884,7 @@ fn row_menu(app: &mut Tern, id: u64, v: &Json, x: f32, y: f32) {
 			tr!("widgets.procs.force_quit_processes")
 		})
 		.lead(Icon::Bolt)
-		.sub(crate::view::menus::glyphs("⌘⌫"))
+		.sub(menus::spelled("cmd+backspace"))
 		.on_click({
 			let targets = targets.clone();
 			move |doc| {
@@ -1897,7 +1901,11 @@ fn row_menu(app: &mut Tern, id: u64, v: &Json, x: f32, y: f32) {
 			tr!("widgets.procs.copy_rows")
 		})
 		.lead(Icon::Copy)
-		.sub(crate::view::menus::glyphs("⌘C"))
+		.sub(if cfg!(native) {
+			menus::keycaps(super::commands::Command::Copy)
+		} else {
+			menus::spelled("cmd+c")
+		})
 		.on_click(move |doc| {
 			super::defer(doc, move |app| {
 				dispatch_event(app, id, "procs", "click", json!({ "cmd": "copy" }));

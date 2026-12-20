@@ -473,6 +473,15 @@ fn mount_file(
 		mode_keys,
 		waker: Some(Rc::new(move |_, _| waker.clone())),
 		markdown_chord: super::keys::markdown_chord,
+		// A draft only receives Markdown chords through keydown. Modifier
+		// taps dispatch to a file pane, not the overlay.
+		markdown_keys: |chord| {
+			use super::keymap;
+			keymap::current()
+				.keys(&keymap::Action::Markdown(chord))
+				.find(|keys| matches!(*keys, [key] if key.tapped().is_none()))
+				.map_or_default(|keys| keymap::label(&keymap::caps(keys)))
+		},
 		..EditorPolicy::default()
 	});
 	ui.provide(root, super::keys::code_policy());
