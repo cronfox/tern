@@ -440,7 +440,7 @@ pub fn append(ui: &mut Document, parent: NodeId, spans: &[Span]) {
 /// ([`crate::view::State::link_click`]), with the shortcut modifier as this
 /// platform names it (`⌘-click`, `Ctrl-click`).
 pub fn link_title(href: &str) -> String {
-	let key = match Keymap::HOST {
+	let key = match stencil_kit::shortcut_keymap() {
 		Keymap::Apple => "⌘",
 		Keymap::Pc => "Ctrl",
 	};
@@ -978,12 +978,13 @@ mod tests {
 	fn inline_shortcut_keeps_the_chord_readable_in_plain_text() {
 		let mut doc = Document::new();
 		let body = doc.body();
-		append(&mut doc, body, &[span("ctrl+r", "key")]);
-		let expected = match Keymap::HOST {
-			Keymap::Pc => "Ctrl+R",
-			Keymap::Apple => "⌃R",
+		append(&mut doc, body, &[span("ctrl+r", "key"), span(" ", ""), span("cmd+k", "key")]);
+		let (expected, modifier) = match stencil_kit::shortcut_keymap() {
+			Keymap::Pc => ("Ctrl+R Ctrl+K", "Ctrl"),
+			Keymap::Apple => ("⌃R ⌘K", "⌘"),
 		};
 		assert_eq!(doc.text_content(body), expected);
+		assert!(link_title("https://example.org").contains(modifier));
 	}
 
 	#[test]

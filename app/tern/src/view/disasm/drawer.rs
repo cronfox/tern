@@ -934,7 +934,7 @@ mod tests {
 		let mut settings = Settings::default();
 		let back = Action::Disasm(DisasmChord::Back);
 		let forward = Action::Disasm(DisasmChord::Forward);
-		for (keys, actions) in Keymap::defaults(&settings).binds() {
+		for (keys, actions) in Keymap::defaults(&settings, &[]).binds() {
 			if actions.contains(&back) || actions.contains(&forward) {
 				settings
 					.keybinds

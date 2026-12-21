@@ -530,25 +530,112 @@ fn applies(app: &Tern, action: &Action) -> bool {
 	applies_at(app, &Here::new(app), action)
 }
 
+/// The press a binding's keycap denotes. When the binding names a character
+/// rather than a position, use the same US physical key as the keymap's
+/// `same_press` check. Non-US characters retain their logical identity.
+pub(super) fn binding_press(chord: &Shortcut) -> KeyPress {
+	let (code, unshifted) = match chord.key {
+		Key::Other(code) => (code, code.us_char()),
+		key => key.us_physical(),
+	};
+	let mut mods = chord.mods;
+	// A binding can name either the character (`%`) or its base key
+	// (`shift+5`). Both presses type `%` and report `5` as unshifted.
+	if let (Key::Char(c), Some(base)) = (chord.key, unshifted) {
+		mods.shift |= c != base;
+	}
+	let key = if mods.shift {
+		code.us_shifted().map_or(chord.key, Key::Char)
+	} else if let (Key::Other(_), Some(c)) = (chord.key, unshifted) {
+		Key::Char(c)
+	} else {
+		chord.key
+	};
+	KeyPress { key, mods, physical: stencil_ui::Physical { code, unshifted } }
+}
+
+/// Probe a binding from its first press, not from the user's in-flight
+/// sequence. A physical chord can claim a character or start a prefix
+/// before dispatch gets to the logical binding.
+fn wins(
+	map: &Keymap,
+	keys: &[Shortcut],
+	action: &Action,
+	here: impl Fn(&Action) -> bool + Copy,
+) -> bool {
+	let Some((start, rest)) = keys.split_first() else {
+		return false;
+	};
+	let (mut ran, mut seq) = first(map, &binding_press(start), here);
+	for key in rest {
+		if !matches!(ran, Some(Resolved::Sequence(None))) {
+			return false;
+		}
+		let Some((result, after)) = next(map, &seq, 0.0, &binding_press(key), here) else {
+			return false;
+		};
+		ran = Some(result);
+		seq = after;
+	}
+	matches!(&ran, Some(Resolved::Run(a) | Resolved::Sequence(Some(a))) if a == action)
+}
+
+/// An editor can open a menu before the stage moves focus to its pane.
+/// Resolve editor actions for the target mode, not the previous pane.
+/// Before the first publication, don't promise a key taken by a host action.
+pub(super) fn binding_wins(doc: &Document, mode: Mode, keys: &[Shortcut], action: &Action) -> bool {
+	let map = keymap::current();
+	let context = KeyContext::current(doc).filter(|ctx| Rc::ptr_eq(&ctx.keymap, &map));
+	wins(&map, keys, action, |other| match other {
+		_ if other == action => true,
+		Action::Code(chord) => code_applies(chord, Some(mode), false, false),
+		Action::Markdown(_) => mode == Mode::Rendered,
+		Action::Sqlite(_)
+		| Action::Notebook(_)
+		| Action::Board(_)
+		| Action::Canvas(_)
+		| Action::Disasm(_)
+		| Action::Browser(_)
+		| Action::Git(_)
+		| Action::Send(_)
+		| Action::Edge(_) => false,
+		_ => context.is_none_or(|ctx| ctx.applies.contains(&address(other))),
+	})
+}
+
 /// A shortcut for a visible control whose keys are shared with other actions.
-/// Skip bindings an earlier action takes here. The control can still show
-/// its own key while disabled (for example, Execute before any SQL is typed).
+/// The control can still show its own key while disabled (for example,
+/// Execute before any SQL is typed).
 pub(super) fn available_caps(app: &Tern, action: &Action) -> Vec<Cow<'static, str>> {
 	let map = keymap::current();
 	let here = LazyCell::new(|| Here::new(app));
 	map.keys(action)
 		.find(|keys| {
-			map.get(keys)
-				.iter()
-				.take_while(|&other| other != action)
-				.all(|other| !applies_at(app, &here, other))
+			wins(&map, keys, action, |other| other == action || applies_at(app, &here, other))
 		})
 		.map_or_default(keymap::caps)
 }
 
+/// An outline's legend mounts before focus enters the editor. Resolve as
+/// if the outline held focus, including its registered edit context.
+pub(super) fn outline_keeps(app: &Tern, press: &KeyPress) -> bool {
+	let here = Here {
+		embed: app.is_embed(),
+		file: Some(Mode::Outline),
+		editor: Some(Mode::Outline),
+		..Here::default()
+	};
+	is_kept(
+		first(&keymap::current(), press, |action| {
+			matches!(action, Action::Edit(_)) || applies_at(app, &here, action)
+		})
+		.0,
+	)
+}
+
 /// Where focus is, as [`applies`] reads it for every action it is asked
 /// about.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Here {
 	embed:       bool,
 	over_stage:  bool,
@@ -607,6 +694,28 @@ impl Here {
 	}
 }
 
+/// Which editor shortcuts run in a file, SQL editor or notebook cell.
+fn code_applies(
+	chord: &CodeChord,
+	editor: Option<Mode>,
+	sql_editor: bool,
+	cell_editor: bool,
+) -> bool {
+	let source = editor.is_some_and(|m| m.is_code() || m == Mode::Hex);
+	match chord {
+		// Leave Enter to Execute SQL and Run Cell.
+		CodeChord::Leave | CodeChord::NewLine(false) => source,
+		CodeChord::SelectLine if sql_editor => false,
+		CodeChord::Find(_) if cell_editor => false,
+		CodeChord::Find(_) | CodeChord::FindStep(_) | CodeChord::UseSelection
+			if editor == Some(Mode::Rendered) =>
+		{
+			true
+		},
+		_ => source || sql_editor || cell_editor,
+	}
+}
+
 /// [`applies`] where focus is `here`.
 fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 	if here.embed
@@ -658,24 +767,7 @@ fn applies_at(app: &Tern, here: &Here, action: &Action) -> bool {
 		..
 	} = *here;
 	match action {
-		// ⌘⏎ stays a SQL editor's Execute (a cell editor's Run comes first).
-		Action::Code(CodeChord::Leave | CodeChord::NewLine(false)) => {
-			editor.is_some_and(|m| m.is_code() || m == Mode::Hex)
-		},
-		// ⌘L stays a SQLite block's log.
-		Action::Code(CodeChord::SelectLine) if sql_editor => false,
-		// The notebook's find bar searches every cell: a cell editor's own
-		// find chords (⌥⌘F) give way to it.
-		Action::Code(CodeChord::Find(_)) if cell_editor => false,
-		// Rendered Markdown finds over the text it draws.
-		Action::Code(CodeChord::Find(_) | CodeChord::FindStep(_) | CodeChord::UseSelection)
-			if editor == Some(Mode::Rendered) =>
-		{
-			true
-		},
-		Action::Code(_) => {
-			editor.is_some_and(|m| m.is_code() || m == Mode::Hex) || sql_editor || cell_editor
-		},
+		Action::Code(chord) => code_applies(chord, editor, sql_editor, cell_editor),
 		Action::Markdown(_) => editor == Some(Mode::Rendered),
 		// Its chords need a focused SQLite block, which `sqlite` already read.
 		Action::Sqlite(chord) => sqlite && super::sqlite::applies(app, *chord),
@@ -1298,18 +1390,7 @@ pub fn apply(app: &mut Tern) {
 	Sequence::default().store(&mut app.ui);
 	let errors = keymap::apply(&app.session.settings, app.plugins.binds());
 	app.bar.set_bar(super::window::menu_bar(app));
-	// The mode controls show the keys: relabel them from the new keymap.
-	for &handle in app.stage.registered_views::<stencil_editor::FileHandle>() {
-		if let Some(mut policy) = app
-			.ui
-			.context::<stencil_editor::EditorPolicy>(handle.root())
-			.cloned()
-		{
-			policy.mode_keys = super::file::editor_host::mode_keys();
-			app.ui.provide(handle.root(), policy);
-		}
-		handle.with_view(&mut app.ui, |ui, view| view.refresh_keys(ui));
-	}
+	refresh_editor_keys(app);
 	if let Some(first) = errors.first() {
 		let more = match errors.len() {
 			1 => String::new(),
@@ -1324,6 +1405,22 @@ pub fn apply(app: &mut Tern) {
 			&stencil_i18n::tr!("core.keys.some_keybinds_were_left_out"),
 			&format!("{first}{more}"),
 		);
+	}
+}
+
+/// Relabel mounted editors when bindings or their layout-dependent claims
+/// change.
+pub(super) fn refresh_editor_keys(app: &mut Tern) {
+	for &handle in app.stage.registered_views::<stencil_editor::FileHandle>() {
+		if let Some(mut policy) = app
+			.ui
+			.context::<stencil_editor::EditorPolicy>(handle.root())
+			.cloned()
+		{
+			super::file::editor_host::refresh_keys(app, &mut policy);
+			app.ui.provide(handle.root(), policy);
+		}
+		handle.with_view(&mut app.ui, |ui, view| view.refresh_keys(ui));
 	}
 }
 
@@ -1889,6 +1986,59 @@ mod tests {
 	}
 
 	#[test]
+	fn physical_shortcuts_and_prefixes_win_over_logical_hints() {
+		use crate::settings::{Binding, Settings};
+
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings {
+			keybinds: [
+				("ctrl+key_k".into(), Binding::One("palette".into())),
+				("ctrl+key_j>f1".into(), Binding::One("palette".into())),
+				("ctrl+k".into(), Binding::One("sqlite.execute.execute".into())),
+				("ctrl+j".into(), Binding::One("sqlite.execute.execute".into())),
+				("f8".into(), Binding::One("sqlite.execute.execute".into())),
+			]
+			.into(),
+			..Settings::default()
+		};
+		let mut app =
+			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
+		apply(&mut app);
+		let ctrl = Held { ctrl: true, ..Held::default() }.modifiers(keymap::keyboard().keymap());
+		assert_eq!(resolve(&app, &letter('k', ctrl)), Some(Resolved::Run(Action::Palette)));
+		assert_eq!(resolve(&app, &letter('j', ctrl)), Some(Resolved::Sequence(None)));
+		let run = Action::Sqlite(keymap::SqliteChord::Execute(keymap::sqlite::execute::Key::Execute));
+		assert_eq!(available_caps(&app, &run), ["F8"]);
+	}
+
+	#[test]
+	fn a_sequence_hint_uses_the_shift_that_types_its_symbol() {
+		use crate::settings::{Binding, Settings};
+
+		let settings = Settings {
+			keybinds: [
+				("f6>digit_5".into(), Binding::One("palette".into())),
+				("f6>%".into(), Binding::One("new_tab".into())),
+			]
+			.into(),
+			..Settings::default()
+		};
+		let (map, errors) = Keymap::new(&settings, &[]);
+		assert!(errors.is_empty(), "{errors:?}");
+		let (_, seq) = first(&map, &press(Key::F(6), false), |_| true);
+		let percent = KeyPress {
+			key:      Key::Char('%'),
+			mods:     Modifiers { shift: true, ..NONE },
+			physical: Physical { code: Code::Digit5, unshifted: Some('5') },
+		};
+		let tab = Action::Run(Command::NewTab);
+		let (ran, _) = next(&map, &seq, 0.0, &percent, |_| true).unwrap();
+		assert_eq!(ran, Resolved::Sequence(Some(tab.clone())));
+		let keys = map.keys(&tab).find(|k| k.len() == 2).unwrap();
+		assert!(wins(&map, keys, &tab, |_| true));
+	}
+
+	#[test]
 	fn a_prefix_waits_for_its_next_key_and_an_unbound_one_ends_it() {
 		let map = tmux();
 		let all = |_: &Action| true;
@@ -2257,7 +2407,7 @@ mod tests {
 			app.ui.set_viewport(1280.0, 800.0, 1.0);
 			apply(&mut app);
 			let parent = app.ui.body();
-			let policy = crate::view::file::editor_host::policy(0, stencil_thread::Wake::Noop);
+			let policy = crate::view::file::editor_host::policy(&app, 0);
 			app.ui.provide(parent, policy);
 			let source: stencil_editor::EditorSource =
 				std::rc::Rc::new(std::cell::RefCell::new(None::<stencil_code::Document>));

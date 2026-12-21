@@ -36,6 +36,17 @@ use crate::host::{PopupItem, with_state};
 /// Text up to this many bytes parses on the UI thread.
 pub const SYNC_PARSE: usize = 256 * 1024;
 
+/// Keys the data view consumes before the host gets its shortcuts. Both
+/// manifest forms own Add (a dependency or a workflow step); task lists
+/// use the same mode but leave that chord alone.
+pub fn reserves_key(kind: stencil_code::Kind, mode: Mode, press: &stencil_ui::KeyPress) -> bool {
+	kind == stencil_code::Kind::Manifest && mode == Mode::Form && add_key(press.key, press.mods)
+}
+
+fn add_key(key: stencil_ui::Key, mods: stencil_ui::Modifiers) -> bool {
+	mods.primary && key.lowercase() == stencil_ui::Key::Char('n')
+}
+
 /// What the data views may fetch and where they keep it
 /// ([`crate::FileView::set_net`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

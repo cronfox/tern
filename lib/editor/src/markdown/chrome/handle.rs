@@ -1117,17 +1117,17 @@ fn open_menu(ed: &mut MarkdownEditor, ui: &mut UiDoc, unit: (usize, usize)) {
 	};
 	items.push(op(
 		stencil_i18n::tr!("markdown_handle.duplicate"),
-		&keys(Chord::Duplicate),
+		&keys(ui, Chord::Duplicate),
 		Op::Duplicate,
 	));
 	items.push(op(
 		stencil_i18n::tr!("markdown_handle.move_up"),
-		&keys(Chord::MoveBlock(false)),
+		&keys(ui, Chord::MoveBlock(false)),
 		Op::Move(false),
 	));
 	items.push(op(
 		stencil_i18n::tr!("markdown_handle.move_down"),
-		&keys(Chord::MoveBlock(true)),
+		&keys(ui, Chord::MoveBlock(true)),
 		Op::Move(true),
 	));
 	if let Some(node) = doc

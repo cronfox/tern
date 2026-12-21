@@ -1100,17 +1100,20 @@ fn drag_end(doc: &mut Document, root: El, _ev: &mut Event) {
 	}
 }
 
-/// The host can take Shift+Copy for Copy itself: in an edit context
-/// that copies the value, not its path.
-pub(super) fn copy_path_keys(doc: &Document, node: El) -> &'static [&'static str] {
-	let press = stencil_ui::KeyPress {
+/// The outline's Copy Path gesture, for a host to check in its keymap.
+pub fn copy_path_press() -> stencil_ui::KeyPress {
+	stencil_ui::KeyPress {
 		key:      Key::Char('C'),
 		mods:     stencil_ui::Modifiers { primary: true, shift: true, ..Default::default() },
 		physical: stencil_ui::Physical { code: stencil_ui::Code::KeyC, unshifted: Some('c') },
-	};
+	}
+}
+
+/// The outline yields to any host action, not only the editor's Copy.
+pub(super) fn copy_path_keys(doc: &Document, node: El) -> &'static [&'static str] {
 	if doc
 		.context::<crate::EditorPolicy>(node)
-		.is_some_and(|policy| (policy.binds_edit)(&press, EditCommand::Copy))
+		.is_some_and(|policy| policy.outline_keeps_copy_path)
 	{
 		&[]
 	} else {

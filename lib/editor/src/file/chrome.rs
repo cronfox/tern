@@ -1100,7 +1100,7 @@ impl FileView {
 				.context::<EditorPolicy>(root)
 				.map(|p| p.save_keys)
 				.unwrap_or(crate::host::default_save_keys);
-			keys(self.kind, self.mode)
+			keys(ui, self.kind, self.mode)
 		} else {
 			Vec::new()
 		};

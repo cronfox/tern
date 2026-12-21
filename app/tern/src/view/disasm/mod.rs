@@ -69,25 +69,33 @@ use crate::session::{
 	hosts,
 };
 
-/// Prefer the configured action. These three also have local Shift gestures
-/// in `keys::handle_key` but no default binding in the keymap.
+/// Prefer configured keys, but a local Shift gesture runs before the keymap
+/// and can't start a global sequence, even one bound to the same action.
 fn chord_label(chord: DisasmChord) -> String {
-	let label = keymap::shown_label(&Action::Disasm(chord));
-	if !label.is_empty() {
-		return label;
-	}
-	let local = match chord {
-		DisasmChord::XrefsTree => "shift+x",
-		DisasmChord::PosteriorComment => "shift+i",
-		DisasmChord::ExportFile => "shift+e",
-		_ => return label,
-	};
-	let keys = [local.parse().expect("local disassembler shortcut")];
+	let shift = stencil_ui::Modifiers { shift: true, ..Default::default() };
 	let map = keymap::current();
-	if map.unbinds(&keys) || map.starts(&keys) {
-		return label;
+	let action = Action::Disasm(chord);
+	if let Some(binding) = map.keys(&action).find(|binding| {
+		let [first, rest @ ..] = *binding else {
+			return false;
+		};
+		if first.mods != shift {
+			return true;
+		}
+		let key = super::keys::binding_press(first).latin_key().lowercase();
+		keys::SHIFT_GESTURES
+			.iter()
+			.find(|(k, _)| *k == key)
+			.is_none_or(|(_, local)| rest.is_empty() && *local == chord)
+	}) {
+		return keymap::label(&keymap::caps(binding));
 	}
-	keymap::label(&keymap::caps(&keys))
+	keys::SHIFT_GESTURES
+		.iter()
+		.find(|(_, local)| *local == chord)
+		.map_or_else(String::new, |&(key, _)| {
+			keymap::label(&keymap::caps(&[stencil_ui::Shortcut { key, mods: shift }]))
+		})
 }
 
 fn chord_title(title: &str, chord: DisasmChord) -> String {

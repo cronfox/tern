@@ -35,6 +35,7 @@ pub mod model;
 pub mod records;
 
 use std::{
+	borrow::Cow,
 	cell::{Ref, RefCell, RefMut},
 	fmt::{self, Write as _},
 	ops::Range,
@@ -2379,6 +2380,54 @@ fn follow_link(app: &mut Tern, id: u64, row: usize, col: usize) {
 	}
 }
 
+/// The menu acts on `p`, whereas a key edits the grid's current cell.
+/// The sheet shortcut only opens it when the sheet is following that cell.
+fn edit_cell_keys(app: &Tern, view: &SqliteView, tab: &Tab, p: Pos) -> Vec<Cow<'static, str>> {
+	use crate::{
+		session::sqlite::{Area, Sheet},
+		view::{
+			keymap::{Action, SqliteChord},
+			keys::available_caps,
+		},
+	};
+
+	let edit = SqliteChord::Browse(Chord::EditCell);
+	let Some(block) = app
+		.session
+		.focused()
+		.filter(|pane| pane.id == view.id)
+		.and_then(Pane::sqlite)
+	else {
+		return Vec::new();
+	};
+	if block.area != Area::Browse
+		|| !view.is_open()
+		|| tab.grid.get(&app.ui).and_then(Grid::current) != Some(p)
+		|| tab.meta.column(p.col).is_none()
+	{
+		return Vec::new();
+	}
+	let Some(key) = tab.model.lead(p.row, 0) else {
+		return Vec::new();
+	};
+	if super::applies(app, edit) {
+		let keys = available_caps(app, &Action::Sqlite(edit));
+		if !keys.is_empty() {
+			return keys;
+		}
+	}
+	let toggle = SqliteChord::Sheet(Sheet::Cell);
+	if block.sheet == Some(Sheet::Cell)
+		|| !super::applies(app, toggle)
+		|| !view
+			.cell
+			.follows_browse_cell(&tab.table, p.row, p.col - 1, key)
+	{
+		return Vec::new();
+	}
+	available_caps(app, &Action::Sqlite(toggle))
+}
+
 /// The context menu of cell `p` (DB4S's grid menu): Edit cell and Set to
 /// NULL, the clipboard, then filtering by its value. What a read-only grid
 /// can't do is left out; its column's formats are the header's.
@@ -2394,27 +2443,12 @@ fn cell_menu(app: &mut Tern, id: u64, p: Pos, x: f32, y: f32) {
 	let filterable = data.is_some()
 		&& tab.model.value(p.row, p.col - 1).is_some()
 		&& !tab.model.is_binary(p.row, p.col.saturating_sub(1));
+	let edit_keys = edit_cell_keys(app, view, &tab, p);
 	drop(tab);
-	// Prefer a binding for Edit Cell itself. The sheet toggle also opens
-	// the current cell, but only while the sheet isn't already showing.
-	let edit = keymap::Action::Sqlite(keymap::SqliteChord::Browse(Chord::EditCell));
-	let sheet = crate::session::sqlite::Sheet::Cell;
-	let edit_keys = if keymap::current().keys(&edit).next().is_some()
-		|| app
-			.session
-			.pane(id)
-			.and_then(Pane::sqlite)
-			.and_then(|b| b.sheet)
-			== Some(sheet)
-	{
-		menus::action(&edit)
-	} else {
-		menus::action(&keymap::Action::Sqlite(keymap::SqliteChord::Sheet(sheet)))
-	};
 	let mut items = vec![
 		MenuItem::new(tr!("sqlite.browse.edit_cell"))
 			.lead(Icon::Pen)
-			.sub(edit_keys)
+			.sub(menus::chord_fragment(edit_keys))
 			.on_click(move |doc: &mut Document| {
 				crate::view::defer(doc, move |app| open_cell(app, id, p.row, p.col));
 			}),
@@ -3264,6 +3298,65 @@ fn script_menu(app: &mut Tern, id: u64, row: usize, col: usize, header: bool) {
 #[cfg(test)]
 mod tests {
 	use super::{Script, thousands};
+
+	#[cfg(desktop)]
+	#[test]
+	fn edit_cell_hint_only_names_a_key_that_opens_the_menu_cell() {
+		use stencil_kit::grid::Pos;
+
+		use crate::{
+			session::sqlite::{Area, Sheet},
+			settings::Binding,
+			view::{
+				Tern, keys,
+				sqlite::{
+					self, SqliteView,
+					host_tests::{shortcut_app, until},
+				},
+			},
+		};
+
+		let (_dir, mut app, id) = shortcut_app([
+			("f4", Binding::Many(vec!["palette".into(), "sqlite.sheet.cell".into()])),
+			("f6", Binding::Many(vec!["palette".into(), "sqlite.browse.edit_cell".into()])),
+			("f7", Binding::One("sqlite.sheet.cell".into())),
+		]);
+		sqlite::world::Script::Exec("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2);".into())
+			.run(&mut app)
+			.unwrap();
+		until(&mut app, "the table", sqlite::settled);
+		sqlite::show_area(&mut app, id, Area::Browse);
+		until(&mut app, "the rows", sqlite::settled);
+		"sqlite browse select 1:a"
+			.parse::<Script>()
+			.unwrap()
+			.run(&mut app, id)
+			.unwrap();
+
+		let cell = Pos::new(0, 1);
+		let hint = |app: &Tern, p| {
+			let view = app.stage.registered::<SqliteView>(id).unwrap();
+			super::edit_cell_keys(app, view, &view.browse.tab().unwrap(), p)
+		};
+		assert_eq!(hint(&app, cell), ["F7"], "F6 opens the palette");
+		assert!(hint(&app, Pos::new(1, 1)).is_empty(), "another cell is current");
+		sqlite::cell::follow(&mut app, id, None);
+		assert!(hint(&app, cell).is_empty(), "the sheet isn't following this cell");
+		super::selection_changed(&mut app, id);
+		sqlite::set_sheet(&mut app, id, Some(Sheet::Cell));
+		assert!(hint(&app, cell).is_empty(), "F7 would close the sheet");
+		app.session
+			.settings
+			.keybinds
+			.insert("f8".into(), Binding::One("sqlite.browse.edit_cell".into()));
+		keys::apply(&mut app);
+		assert_eq!(hint(&app, cell), ["F8"]);
+		assert!(hint(&app, Pos::new(1, 1)).is_empty());
+		sqlite::set_sheet(&mut app, id, Some(Sheet::Schema));
+		let sheet = app.ui.query_all(".sq-sheet-head button").unwrap()[0];
+		app.ui.focus(sheet);
+		assert_eq!(hint(&app, cell), ["F7"], "the sheet takes F8 but not the toggle");
+	}
 
 	#[test]
 	fn scripts_round_trip() {

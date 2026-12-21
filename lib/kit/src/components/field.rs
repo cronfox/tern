@@ -18,7 +18,7 @@ use std::{any::Any, borrow::Cow, marker::PhantomData, ops::Range};
 use stencil_icons::{AnyIcon, IconSet};
 use stencil_ui::{
 	Document, EventKind, FieldBehavior, FieldHighlight, Handle, Key, NodeId, RetainedComponent,
-	Sheet, Tag, css::HighlightName, input::FieldIdentity, sheet,
+	Sheet, Tag, css::HighlightName, input::FieldIdentity, sheet, ui,
 };
 
 use crate::{Glyphs, Kbd};
@@ -70,40 +70,34 @@ impl FieldHandle {
 	/// Updates a search field's shortcut hint without replacing its input.
 	/// An empty label removes the hint when the action is unbound.
 	pub fn set_keys(self, ui: &mut Document, keys: impl Into<String>) {
+		let Some(&SearchSlots { icon, .. }) = ui.state(self.root) else {
+			return;
+		};
 		let keys = keys.into();
-		let slot = ui
-			.children(self.root)
-			.iter()
-			.copied()
-			.find(|&n| ui.has_class(n, "fld-kbd"));
-		if let Some(slot) = slot {
-			if keys.is_empty() {
-				ui.remove(slot);
-			} else {
-				ui.patch_component::<Kbd>(slot, Kbd::default().key(keys));
-			}
-		} else if !keys.is_empty() {
-			let before = ui
-				.children(self.root)
-				.iter()
-				.copied()
-				.find(|&n| ui.has_class(n, "fld-status"))
-				.or(self.clear);
-			let slot = Kbd::default().key(keys).mount_in(ui, self.root);
-			ui.add_class(slot, "fld-kbd");
-			ui.set_attr(slot, "part", "kbd");
-			ui.set_attr(slot, "aria-hidden", "true");
-			ui.insert_before(self.root, slot, before);
+		let mut hint = None;
+		// The patch borrows the leading nodes and owns only the optional
+		// keycap. The live status and clear button stay after these slots.
+		ui!(patch ui, self.root =>
+			<div>
+				{icon}
+				{self.input}
+				if !keys.is_empty() {
+					<Kbd ref={&mut hint} class="fld-kbd" key={keys} aria-hidden="true"/>
+				}
+			</div>
+		);
+		if let Some(hint) = hint {
+			ui.patch_attr(hint, "part", "kbd");
 		}
 	}
 
 	/// Updates the optional live search status, if the field has one.
 	pub fn set_status(self, ui: &mut Document, status: &str) {
-		for node in ui.children(self.root).to_vec() {
-			if ui.has_class(node, "fld-status") {
-				ui.set_text(node, status);
-				break;
-			}
+		if let Some(node) = ui
+			.state::<SearchSlots>(self.root)
+			.and_then(|slots| slots.status)
+		{
+			ui.set_text(node, status);
 		}
 	}
 
@@ -286,16 +280,17 @@ fn mount_field(
 	look: &Look,
 	icon: Option<AnyIcon>,
 	class: &str,
-) -> (NodeId, NodeId) {
+) -> (NodeId, NodeId, Option<NodeId>) {
 	let root = ui.create(Tag::Div);
 	ui.add_class(root, "fld");
 	for c in class.split_whitespace() {
 		ui.add_class(root, c);
 	}
-	if let Some(icon) = icon {
+	let icon = icon.map(|icon| {
 		let svg = super::decorative_icon(ui, icon, root);
 		ui.set_attr(svg, "part", "icon");
-	}
+		svg
+	});
 	let input = ui.create(Tag::Input);
 	ui.add_class(input, "fld-in");
 	ui.set_attr(input, "part", "input");
@@ -305,7 +300,7 @@ fn mount_field(
 	ui.append(parent, root);
 	ui.sync_input_value(input, look.key.identity(), &look.value);
 	ui.set_attr(root, "data-field", true);
-	(root, input)
+	(root, input, icon)
 }
 
 /// Adds the `.fld-x` clear button to `root`.
@@ -441,7 +436,7 @@ impl<A: 'static> TextField<A> {
 	/// edit, a clear, ⏎ or Esc produces (Esc off). A markup host registers
 	/// [`Document::on_action`], and a bare document host simply drops them.
 	pub fn render(self, ui: &mut Document, parent: NodeId) -> FieldHandle {
-		let (root, input) = mount_field(ui, parent, &self.look, self.icon, "");
+		let (root, input, _) = mount_field(ui, parent, &self.look, self.icon, "");
 		let clear = self.clearable.then(|| mount_clear(ui, root));
 		let handle = FieldHandle { root, input, clear };
 		let keys = self.look.keys;
@@ -565,6 +560,12 @@ fn wire_field(
 	}
 }
 
+/// Search-only slots shared by direct mounts and retained components.
+struct SearchSlots {
+	icon:   Option<NodeId>,
+	status: Option<NodeId>,
+}
+
 /// A filter field: search icon, placeholder, clear button while there is
 /// text; Esc clears it. An empty field leaves Esc to its host by default.
 pub struct SearchField<A: 'static = ()> {
@@ -632,16 +633,18 @@ impl<A: 'static> SearchField<A> {
 	/// [`FieldAction`]s with no application effects.
 	pub fn render(self, ui: &mut Document, parent: NodeId) -> FieldHandle {
 		let search = Glyphs::of(ui).search;
-		let (root, input) = mount_field(ui, parent, &self.look, Some(search), "search");
+		let (root, input, icon) = mount_field(ui, parent, &self.look, Some(search), "search");
 		ui.set_attr(input, "type", "search");
-		if let Some(status) = &self.status {
+		let status = self.status.as_deref().map(|status| {
 			let slot = ui.create(Tag::Span);
 			ui.add_class(slot, "fld-status");
 			ui.set_attr(slot, "part", "status");
 			ui.set_attr(slot, "aria-live", "polite");
 			ui.append_text(slot, status);
 			ui.append(root, slot);
-		}
+			slot
+		});
+		ui.set_state(root, SearchSlots { icon, status });
 		let clear = Some(mount_clear(ui, root));
 		let handle = FieldHandle { root, input, clear };
 		if let Some(keys) = self.keys {
@@ -917,7 +920,7 @@ impl<A: 'static, M: 'static> NumberField<A, M> {
 	/// behavior, wired to the typed [`NumberAction`]s with no application
 	/// effects.
 	pub fn render(self, ui: &mut Document, parent: NodeId) -> NumberHandle<M> {
-		let (root, input) = mount_field(ui, parent, &self.look, None, "num");
+		let (root, input, _) = mount_field(ui, parent, &self.look, None, "num");
 		ui.set_attr(
 			input,
 			"inputmode",
@@ -1398,25 +1401,44 @@ mod tests {
 		let body = doc.body();
 		let field = |keys| SearchField::<()>::default().keys(keys).status("3 matches");
 		let root = doc.mount_component::<SearchField>(body, field("Ctrl+F"));
-		let input = doc
-			.component_state::<SearchField>(root)
-			.unwrap()
-			.field()
-			.input;
-		doc.set_input_value(input, "draft");
-		doc.patch_component::<SearchField>(root, field(""));
+		let handle = doc.component_state::<SearchField>(root).unwrap().field();
+		let input = handle.input;
+		doc.focus(input);
+		doc.handle_input(InputEvent::Text("draft".into()));
+		doc.select_input_range(input, 1, 4);
+		for (keys, expected) in [("", ""), ("Alt+B", "AltB"), ("Ctrl+Shift+G", "Ctrl⇧G")] {
+			doc.patch_component::<SearchField>(root, field(keys));
+			assert_eq!(doc.text_content(root), format!("{expected}3 matches"));
+			assert_eq!(doc.focused(), Some(input));
+			assert_eq!(doc.input_value(input), "draft");
+			assert_eq!(caret(&doc, input), (1, 4));
+			assert!(doc.attr(handle.clear.unwrap(), "hidden").is_none());
+		}
+		doc.handle_input(InputEvent::Text("o".into()));
+		assert_eq!(doc.input_value(input), "dot");
+	}
+
+	#[test]
+	fn search_handle_can_bind_an_initially_absent_hint_without_resetting_status() {
+		let mut doc = Document::new();
+		let body = doc.body();
+		let field = SearchField::<()>::default()
+			.status("")
+			.render(&mut doc, body);
+		field.set_status(&mut doc, "1 of 2");
+		field.set_keys(&mut doc, String::from("Ctrl+F"));
+		assert_eq!(doc.text_content(field.root), "CtrlF1 of 2");
+		field.set_keys(&mut doc, "⌘G");
+		assert_eq!(doc.text_content(field.root), "⌘G1 of 2");
+		field.set_keys(&mut doc, "");
+		assert_eq!(doc.text_content(field.root), "1 of 2");
 		assert!(
 			!doc
-				.children(root)
+				.children(field.root)
 				.iter()
-				.any(|&n| doc.has_class(n, "fld-kbd"))
+				.any(|&node| doc.has_class(node, "kbd"))
 		);
-		doc.patch_component::<SearchField>(root, field("Alt+B"));
-		doc.patch_component::<SearchField>(root, field("Ctrl+G"));
-		let text = doc.text_content(root);
-		assert!(text.contains("CtrlG3 matches"), "{text}");
-		assert!(!text.contains("AltB"), "{text}");
-		assert_eq!(doc.input_value(input), "draft");
+		assert!(doc.attr(field.clear.unwrap(), "hidden").is_some());
 	}
 
 	#[test]

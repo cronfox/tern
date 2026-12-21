@@ -747,6 +747,24 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64, waker: stencil_thread::
 }
 
 impl CellView {
+	/// A sheet toggle reveals the last cell followed, which can differ
+	/// from the grid's selection (for instance after cancelling a move).
+	pub(super) fn follows_browse_cell(
+		&self,
+		table: &ObjectId,
+		row: usize,
+		column: usize,
+		key: &Value,
+	) -> bool {
+		self.cell.as_ref().is_some_and(|cell| {
+			cell.source == Source::Browse
+				&& cell.table.as_ref() == Some(table)
+				&& cell.row == row
+				&& cell.column == column
+				&& &cell.key == key
+		})
+	}
+
 	/// Whether jobs run (a cell read, an evaluation).
 	pub const fn busy(&self) -> bool {
 		!self.jobs.is_empty()

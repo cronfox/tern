@@ -2472,12 +2472,7 @@ fn search_status_text(searching: bool, count: usize) -> String {
 	if searching {
 		String::from("Searching…")
 	} else if count == 0 {
-		let repeat = chord_label(DisasmChord::FindNext);
-		if repeat.is_empty() {
-			String::from("Press Enter to search")
-		} else {
-			format!("Press Enter to search · {repeat} repeats last search")
-		}
+		String::from("Press Enter to search")
 	} else if count == 1 {
 		String::from("1 match")
 	} else {
@@ -3668,5 +3663,28 @@ fn patch_preview_text(input: &str) -> (String, bool) {
 			(format!("{} {noun}: {}{tail}", bytes.len(), hex.join(" ")), false)
 		},
 		Err(err) => (err.to_owned(), true),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::{
+		settings::{Binding, Settings},
+		view::keymap::{self, Action, DisasmChord},
+	};
+
+	#[test]
+	fn search_dialog_does_not_advertise_rebound_find_next() {
+		let mut settings = Settings::default();
+		settings
+			.keybinds
+			.insert("f8".into(), Binding::One(Action::Disasm(DisasmChord::FindNext).to_string()));
+		let errors = keymap::apply(&settings, &[]);
+		let status = super::search_status_text(false, 0);
+		keymap::apply(&Settings::default(), &[]);
+
+		assert!(errors.is_empty(), "{errors:?}");
+		assert!(status.contains("Enter"), "{status}");
+		assert!(!status.contains("F8"), "{status}");
 	}
 }

@@ -447,7 +447,7 @@ pub(super) fn chord<S: AsRef<str>>(caps: &[S]) -> MenuChild {
 }
 
 /// Paints already-owned or static keycaps in a menu row.
-fn chord_fragment(caps: Vec<Cow<'static, str>>) -> MenuChild {
+pub(super) fn chord_fragment(caps: Vec<Cow<'static, str>>) -> MenuChild {
 	MenuChild::new(move |doc: &mut Document, slot: NodeId| {
 		if !caps.is_empty() {
 			doc.mount_component::<Kbds>(slot, Kbds::default().keys(&caps).plain(true));

@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Menus, tooltips and buttons in the disassembler, file browser and other views could show Mac shortcuts on Windows and Linux
+
 ## 1.0.1
 
 ### Breaking Changes

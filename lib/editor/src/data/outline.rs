@@ -36,7 +36,7 @@ use stencil_ui::{
 	Document, EditContext, Items, NodeId as El, ScrollBlock, Tag, css::Property as P, ui,
 };
 
-pub use self::handlers::save_value;
+pub use self::handlers::{copy_path_press, save_value};
 use self::{
 	extends::Extends,
 	model::{Folds, Kind, ROW, Row, Rows, SegRef, step},
@@ -1141,7 +1141,7 @@ impl OutlineView {
 		self.foot(doc);
 	}
 
-	/// Refreshes the legend's host-provided mode shortcut.
+	/// Refreshes the legend's shortcuts after the host changes its keymap.
 	pub(crate) fn refresh_keys(&self, doc: &mut Document) {
 		replace_children(doc, self.foot_keys, legend);
 	}

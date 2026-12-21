@@ -191,49 +191,49 @@ impl FileHandle {
 pub struct EditorPolicy {
 	/// Whether the host shows mermaid diagrams large
 	/// (`EditorAction::ViewDiagram`).
-	pub views_diagrams:     bool,
+	pub views_diagrams:          bool,
 	/// Whether executable metadata cards show "Open in Disassembler".
-	pub opens_disassembler: bool,
+	pub opens_disassembler:      bool,
 	/// Whether Markdown code block language menus end with "Add a language…".
-	pub adds_languages:     bool,
+	pub adds_languages:          bool,
 	/// Mode toggle shortcut shown in tooltips and the outline legend.
-	pub mode_keys:          String,
+	pub mode_keys:               String,
 	/// Save keycaps on the Recreate button, empty when unbound or unavailable.
-	pub save_keys:          fn(stencil_code::Kind, Mode) -> Vec<std::borrow::Cow<'static, str>>,
-	/// Whether the host binds an edit command to a press in an edit context.
-	/// Unlike `CodePolicy::keeps`, this can be queried before the view has
-	/// focus.
-	pub binds_edit:         fn(&KeyPress, stencil_ui::EditCommand) -> bool,
+	pub save_keys:
+		fn(&stencil_ui::Document, stencil_code::Kind, Mode) -> Vec<std::borrow::Cow<'static, str>>,
+	/// Whether the host takes [`crate::data::outline::copy_path_press`] in
+	/// the outline's edit context, even when mounted before focus enters it.
+	pub outline_keeps_copy_path: bool,
 	/// Window waker handed to background decode/parse workers.
-	pub waker:              Option<Rc<dyn Fn(&stencil_ui::Document, NodeId) -> Wake>>,
+	pub waker:                   Option<Rc<dyn Fn(&stencil_ui::Document, NodeId) -> Wake>>,
 	/// Opens a scratch editor for a structured string from an outline view.
 	pub open_value_editor: Option<
 		Rc<dyn Fn(&mut stencil_ui::Document, NodeId, crate::data::outline::ValueDraft) -> bool>,
 	>,
 	/// Opens an inline image view's picture large (lightbox); `false` toggles
 	/// fit ↔ 100% in place.
-	pub view_image:         Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
+	pub view_image:              Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
 	/// The host's larger view for videos; `None` hides the player's
 	/// full-screen button (read when the player mounts).
-	pub video_focus:        Option<VideoFocus>,
+	pub video_focus:             Option<VideoFocus>,
 	/// Goes back (`forward == false`) or forward through shown files.
-	pub history:            Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId, bool) -> bool>>,
+	pub history:                 Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId, bool) -> bool>>,
 	/// The rendered Markdown chord `press` presses (defaults to
 	/// [`crate::markdown::keys::chord`]).
 	pub markdown_chord:
 		fn(&stencil_ui::Document, NodeId, &KeyPress) -> Option<crate::markdown::keys::Chord>,
 	/// Shortcut shown for a rendered Markdown chord, empty when unbound.
-	pub markdown_keys:      fn(crate::markdown::keys::Chord) -> String,
+	pub markdown_keys:           fn(&stencil_ui::Document, crate::markdown::keys::Chord) -> String,
 	/// Pastes a clipboard image into rendered Markdown (`false` when none).
-	pub paste_image:        Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
+	pub paste_image:             Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
 	/// Offers a file picker for an image in rendered Markdown.
-	pub pick_image:         Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
+	pub pick_image:              Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
 	/// Resolves a dropped file `path` into a document link target.
 	pub link_path: Option<Rc<dyn Fn(&stencil_ui::Document, NodeId, &Path) -> Option<String>>>,
 	/// Whether `[[` in rendered Markdown lists notes to link: the host
 	/// answers [`EditorAction::WikiNotes`] and opens
 	/// [`EditorAction::OpenWiki`].
-	pub wiki_links:         bool,
+	pub wiki_links:              bool,
 	/// Optional host override for opening popup menus (`open_popup` falls back
 	/// to `stencil_kit::popup::open_menu` when `None`).
 	pub popup:
@@ -257,13 +257,17 @@ pub(crate) fn policy_mode_keys(doc: &stencil_ui::Document, node: NodeId) -> &str
 }
 
 pub(crate) fn default_save_keys(
+	_: &stencil_ui::Document,
 	_: stencil_code::Kind,
 	_: Mode,
 ) -> Vec<std::borrow::Cow<'static, str>> {
 	vec![stencil_kit::keycap("cmd").into(), "S".into()]
 }
 
-pub(crate) fn default_markdown_keys(chord: crate::markdown::keys::Chord) -> String {
+pub(crate) fn default_markdown_keys(
+	_: &stencil_ui::Document,
+	chord: crate::markdown::keys::Chord,
+) -> String {
 	chord
 		.keys()
 		.first()
@@ -273,24 +277,24 @@ pub(crate) fn default_markdown_keys(chord: crate::markdown::keys::Chord) -> Stri
 impl Default for EditorPolicy {
 	fn default() -> Self {
 		Self {
-			views_diagrams:     false,
-			opens_disassembler: false,
-			adds_languages:     false,
-			mode_keys:          DEFAULT_MODE_KEYS.clone(),
-			save_keys:          default_save_keys,
-			binds_edit:         |_, _| false,
-			waker:              None,
-			open_value_editor:  None,
-			view_image:         None,
-			video_focus:        None,
-			history:            None,
-			markdown_chord:     default_markdown_chord,
-			markdown_keys:      default_markdown_keys,
-			paste_image:        None,
-			pick_image:         None,
-			link_path:          None,
-			wiki_links:         false,
-			popup:              None,
+			views_diagrams:          false,
+			opens_disassembler:      false,
+			adds_languages:          false,
+			mode_keys:               DEFAULT_MODE_KEYS.clone(),
+			save_keys:               default_save_keys,
+			outline_keeps_copy_path: false,
+			waker:                   None,
+			open_value_editor:       None,
+			view_image:              None,
+			video_focus:             None,
+			history:                 None,
+			markdown_chord:          default_markdown_chord,
+			markdown_keys:           default_markdown_keys,
+			paste_image:             None,
+			pick_image:              None,
+			link_path:               None,
+			wiki_links:              false,
+			popup:                   None,
 		}
 	}
 }
@@ -310,7 +314,7 @@ impl PartialEq for EditorPolicy {
 			&& self.adds_languages == other.adds_languages
 			&& self.mode_keys == other.mode_keys
 			&& std::ptr::fn_addr_eq(self.save_keys, other.save_keys)
-			&& std::ptr::fn_addr_eq(self.binds_edit, other.binds_edit)
+			&& self.outline_keeps_copy_path == other.outline_keeps_copy_path
 			&& opt_rc_eq(&self.waker, &other.waker)
 			&& opt_rc_eq(&self.open_value_editor, &other.open_value_editor)
 			&& opt_rc_eq(&self.view_image, &other.view_image)
@@ -336,6 +340,7 @@ impl fmt::Debug for EditorPolicy {
 			.field("opens_disassembler", &self.opens_disassembler)
 			.field("adds_languages", &self.adds_languages)
 			.field("mode_keys", &self.mode_keys)
+			.field("outline_keeps_copy_path", &self.outline_keeps_copy_path)
 			.field("waker", &self.waker.is_some())
 			.field("open_value_editor", &self.open_value_editor.is_some())
 			.field("view_image", &self.view_image.is_some())

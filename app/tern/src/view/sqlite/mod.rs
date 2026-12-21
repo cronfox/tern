@@ -90,7 +90,9 @@ use stencil_kit::{
 	Chip, Kbds, MenuChild, MenuItem, Segmented, SegmentedAction, ToastLevel, Toolbar,
 };
 use stencil_math::Vec2;
-use stencil_ui::{Document, Key, NodeId, PointerButton, RetainedComponent, Tag, css::Length, ui};
+use stencil_ui::{
+	Document, EventKind, Key, NodeId, PointerButton, RetainedComponent, Tag, css::Length, ui,
+};
 use stencil_window::system::{
 	Contents, DialogResult, FileFilter, MessageBox, MessageKind, OpenDialog, SaveDialog,
 };
@@ -674,6 +676,7 @@ struct SqlitePaneProps {
 	can_write:        bool,
 	write_busy:       bool,
 	sheet:            Option<Sheet>,
+	sheet_focused:    bool,
 	sheet_width:      u16,
 	log_open:         bool,
 	show_view_switch: bool,
@@ -2240,6 +2243,21 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 		let block = cx.pane.sqlite().expect("a SQLite block");
 		let view = mount(cx.ui, cx.slots.body, id, block, waker);
 		let owner = view.root;
+		// A focus change within the same pane doesn't re-run its stage reaction.
+		// Compare the settled focus with the last patch: queued events and a
+		// move between two controls in the sheet need no new presentation.
+		let pane = cx.slots.root;
+		let sheet = view.pane(cx.ui).sheet;
+		for kind in [EventKind::FocusIn, EventKind::FocusOut] {
+			cx.ui.on_capture_event(sheet, kind, move |doc, _| {
+				if let Some(state) = doc.component_state::<SqlitePane>(owner)
+					&& matches!(state.props.area, Area::Execute | Area::Browse)
+					&& state.props.sheet_focused != doc.focused_within(sheet).is_some()
+				{
+					doc.invalidate(pane);
+				}
+			});
+		}
 		services::subscribe(cx.ui, owner, &[Capability::Sqlite, Capability::Files], move |app| {
 			receive_results(app, id, owner);
 		});
@@ -2405,6 +2423,7 @@ fn sync_chrome(ui: &mut Document, view: &SqliteView, block: &SqliteBlock) {
 		can_write: open && status.dirty && !status.read_only && !busy,
 		write_busy: busy && status.dirty,
 		sheet: block.sheet,
+		sheet_focused: view.in_sheet(ui),
 		sheet_width: block.sheet_width,
 		log_open: block.log_open,
 		// A SQLite database named .json stays a database: trust the host's open
@@ -4428,13 +4447,64 @@ mod access_tests {
 mod host_tests {
 	use std::{path::Path, time::Duration};
 
-	use super::Phase;
+	use super::{Area, Phase, Sheet, Start, Target};
 	use crate::{
 		daemon::{client::Client, wire},
 		session::{Session, file::Where},
-		settings::Settings,
-		view::Tern,
+		settings::{Binding, Settings},
+		view::{Tern, keys},
 	};
+
+	pub(super) fn shortcut_app<const N: usize>(
+		bindings: [(&str, Binding); N],
+	) -> (tempfile::TempDir, Tern, u64) {
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings {
+			keybinds: bindings
+				.into_iter()
+				.map(|(key, action)| (key.into(), action))
+				.collect(),
+			..Settings::default()
+		};
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		keys::apply(&mut app);
+		let id = app
+			.session
+			.new_sqlite(Target::Memory, Start::Open, Where::Beside);
+		app.render();
+		until(&mut app, "the database to open", super::settled);
+		(dir, app, id)
+	}
+
+	#[test]
+	fn area_shortcuts_follow_focus_into_and_out_of_the_sheet() {
+		let (_dir, mut app, id) = shortcut_app([
+			("f6", Binding::One("sqlite.execute.execute".into())),
+			("f7", Binding::One("sqlite.browse.global_filter".into())),
+		]);
+		app.session.set_sqlite_sheet(id, Some(Sheet::Schema));
+		for (area, selector, expected) in
+			[(Area::Execute, ".sq-x-run .kbd", "F6"), (Area::Browse, ".sq-gfilter .kbd", "F7")]
+		{
+			app.session.set_sqlite_area(id, area);
+			app.render();
+			let sheet = app.ui.query_all(".sq-sheet-head button").unwrap()[0];
+			let outside = app.ui.query_all(".tn-sql").unwrap()[0];
+			for (target, hint) in [(outside, expected), (sheet, ""), (outside, expected)] {
+				app.ui.focus(target);
+				app.ui.dispatch_pending();
+				app.drain_deferred();
+				assert_eq!(app.ui.focused(), Some(target));
+				let caps = app.ui.query_all(selector).unwrap();
+				let shown = caps
+					.first()
+					.map_or_default(|&node| app.ui.text_content(node));
+				assert_eq!(shown, hint, "{area:?}");
+			}
+		}
+	}
 
 	/// A daemon serving in `dir` (another host to the window), and a
 	/// window connection to it.
@@ -4457,7 +4527,7 @@ mod host_tests {
 	}
 
 	/// Polls `app` until `done` holds.
-	fn until(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
+	pub(super) fn until(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
 		let deadline = web_time::Instant::now() + Duration::from_secs(20);
 		while !done(app) {
 			assert!(web_time::Instant::now() < deadline, "gave up waiting for {what}");

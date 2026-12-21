@@ -476,6 +476,10 @@ fn sync(app: &mut Tern) {
 	}
 	app.ui.toggle_class(html, "tabs-v", vertical);
 	app.ui.toggle_class(html, "tabs-h", !vertical);
+	if was_vertical != vertical {
+		// Toggle Sidebar claims its keys only in the vertical layout.
+		super::keys::refresh_editor_keys(app);
+	}
 	if !vertical {
 		return;
 	}

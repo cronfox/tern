@@ -1454,7 +1454,7 @@ fn key(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		})
 		.unwrap_or(false),
 		Key::Backspace | Key::Delete if mods.primary => remove_selected(doc, root),
-		Key::Char('n') if mods.primary => with(doc, root, |doc, v| {
+		key if super::add_key(key, mods) => with(doc, root, |doc, v| {
 			v.edit = Some(Edit::Step("run"));
 			v.render(doc);
 		})

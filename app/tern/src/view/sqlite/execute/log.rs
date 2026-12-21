@@ -11,7 +11,7 @@
 //! document and scroll into view, a switch of source or a Clear starts it
 //! over.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use stencil_code::{
 	CodeAction, CodeData, CodeHandle, CodeSource, Document, FileMeta, Kind, Layout, MenuContext,
@@ -31,7 +31,11 @@ use crate::{
 	session::{Pane, sqlite::SqliteBlock},
 	settings::sqlite::SqliteSettings,
 	view::{
-		Tern, keymap, menus,
+		Tern,
+		commands::Command,
+		keymap::Action,
+		keys::available_caps,
+		menus,
 		sqlite::{SqliteView, phone_query::PageHead},
 	},
 };
@@ -545,19 +549,33 @@ pub fn set_source(app: &mut Tern, id: u64, source: Source) {
 	app.render();
 }
 
+/// Global Find also routes to the log, even when rebinding its shortcut
+/// removed the editor's own Find from that key.
+fn find_keys(app: &Tern, view: &SqliteView) -> Vec<Cow<'static, str>> {
+	if super::super::focused(app) != Some(view.id) || !focused(app, view) || !log_open(app, view.id)
+	{
+		return Vec::new();
+	}
+	if editor_focused(app, view) {
+		let keys = available_caps(app, &Action::Code(CodeChord::Find(false)));
+		if !keys.is_empty() {
+			return keys;
+		}
+	}
+	available_caps(app, &Action::Run(Command::Find))
+}
+
 /// The log's context menu: copy (with a selection) and select all, find,
 /// then clear; an empty log offers only find.
 fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	let MenuContext::Text { selection, .. } = *at else {
 		return;
 	};
-	let Some((code, empty)) = app
-		.stage
-		.registered::<crate::view::sqlite::SqliteView>(id)
-		.map(|v| (v.log.code, v.log.rows == 0))
-	else {
+	let Some(view) = app.stage.registered::<SqliteView>(id) else {
 		return;
 	};
+	let code = view.log.code;
+	let empty = view.log.rows == 0;
 	let mut items = Vec::new();
 	if selection {
 		items.push(
@@ -580,7 +598,7 @@ fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 	}
 	items.push(
 		MenuItem::new(tr!("sqlite.execute_log.find"))
-			.sub(menus::action(&keymap::Action::Code(CodeChord::Find(false))))
+			.sub(menus::chord_fragment(find_keys(app, view)))
 			.on_click(move |doc: &mut UiDocument| {
 				code.run_chord(doc, CodeChord::Find(false));
 			}),
@@ -601,6 +619,29 @@ mod tests {
 	use stencil_db::sqlite::conn::{Entry, Source};
 
 	use super::{source_code, source_of, text_of};
+
+	#[cfg(desktop)]
+	#[test]
+	fn log_find_hint_follows_global_find_when_it_replaces_editor_find() {
+		use crate::{
+			settings::Binding,
+			view::sqlite::{SqliteView, host_tests::shortcut_app},
+		};
+
+		let apple = cfg!(target_os = "macos");
+		let primary_f = if apple { "cmd+f" } else { "ctrl+f" };
+		let (_dir, mut app, id) = shortcut_app([
+			(primary_f, Binding::One("find".into())),
+			("f6", Binding::Many(vec!["palette".into(), "editor.find".into()])),
+		]);
+		app.session.set_sqlite_log(id, true);
+		app.render();
+		let view = app.stage.registered::<SqliteView>(id).unwrap();
+		view.log.code.focus(&mut app.ui);
+		assert_eq!(super::find_keys(&app, view), [if apple { "⌘" } else { "Ctrl" }, "F"]);
+		app.ui.focus(view.root);
+		assert!(super::find_keys(&app, view).is_empty());
+	}
 
 	#[test]
 	fn entries_read_one_after_another_like_db4s() {
