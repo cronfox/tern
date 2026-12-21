@@ -99,6 +99,7 @@ pub mod find;
 pub mod fixture;
 pub mod framing;
 pub mod git;
+pub mod github;
 #[cfg(native)]
 pub mod gitworld;
 pub mod glimpse;
@@ -555,6 +556,8 @@ pub struct Tern {
 	pub disasm:               disasm::DisasmManager,
 	/// Shared thumbnail cache and clipboard for Files (Explorer) blocks.
 	pub explorer:             explorer::ExplorerManager,
+	/// What GitHub said, for the GitHub blocks ([`github`]).
+	pub github:               crate::github::GitHub,
 	/// The force-click peek over a file block.
 	pub quicklook:            quicklook::QuickLook,
 	/// A surface image shown large.
@@ -911,6 +914,7 @@ impl Tern {
 			profiles: profiler::Profiles::default(),
 			disasm: disasm::DisasmManager::default(),
 			explorer: explorer::ExplorerManager::default(),
+			github: crate::github::GitHub::default(),
 			quicklook: quicklook::QuickLook::default(),
 			lightbox: lightbox::Lightbox::default(),
 			annotator: annotate::Annotator::default(),
@@ -1064,6 +1068,7 @@ impl Tern {
 		profiler::install(&mut app);
 		disasm::install(&mut app);
 		explorer::install(&mut app);
+		github::install(&mut app);
 		termlinks::install(&mut app);
 		#[cfg(desktop)]
 		{
@@ -1916,8 +1921,15 @@ pub(crate) fn follow_link(
 		}
 		return;
 	}
+	// A GitHub page opens in a GitHub block; ⌥ opens it as a web page,
+	// where web links open.
+	let github_page =
+		app.session.settings.github_links && crate::github::Target::parse(url).is_some();
+	if !mods.alt && github::route(app, id, url) {
+		return;
+	}
 	let in_tern = app.session.settings.link_target == LinkTarget::Tern;
-	if browser::is_web(url) && in_tern != mods.alt {
+	if browser::is_web(url) && in_tern != (mods.alt && !github_page) {
 		app.session.focus(id);
 		browser::open(app, url);
 	} else if plugin_scheme(url) {

@@ -22,12 +22,13 @@
 //! unnamed on iOS: Metal crashed adding to and saving the archive on iOS 18
 //! and 26.
 //!
-//! A write marks the archive while Metal writes it ([`writing`]). Metal
-//! crashed in `serializeToURL:error:` on macOS 15 too, and that launch never
-//! wrote the archive, so each next one compiled the same pipelines and
+//! A write marks the archive while Metal writes it ([`Archive::mark`]).
+//! Metal crashed in `serializeToURL:error:` on macOS 15 too, and that launch
+//! never wrote the archive, so each next one compiled the same pipelines and
 //! crashed writing them again: a launch that finds a mark left behind
-//! builds its pipelines without the archive, until its key (an OS update)
-//! or the folder (an app update) changes.
+//! builds its pipelines without the archive until its key changes (an OS
+//! update). The mark sits above the app version's folder ([`Key::mark`]),
+//! so an app update, which starts a new folder, does not crash once more.
 
 use std::{
 	fmt,
@@ -85,12 +86,6 @@ impl Identity {
 	fn key(&self) -> Key {
 		Key::new("mtlar", &(self, FORMAT))
 	}
-}
-
-/// The mark next to the archive at `path` that [`Archive::save`] leaves
-/// while Metal writes it: one found at open names a launch that died there.
-fn writing(path: &Path) -> PathBuf {
-	path.with_extension("mtlar.writing")
 }
 
 /// The size of the archive file at `path` when it is one to open: there,
@@ -166,6 +161,9 @@ pub(super) struct Archive {
 	/// A background worker is draining [`Self::pending`].
 	adding:  AtomicBool,
 	path:    PathBuf,
+	/// What [`Self::save`] leaves while Metal writes the archive: one found
+	/// at open names a launch that died there.
+	mark:    PathBuf,
 	/// Bytes of the file the launch started from (0: none).
 	loaded:  u64,
 	/// Pipelines found in the archive.
@@ -223,8 +221,10 @@ impl Archive {
 				.to_string(),
 			msl:    msl.0,
 		};
-		let path = identity.key().path(dir);
-		if writing(&path).exists() {
+		let key = identity.key();
+		let path = key.path(dir);
+		let mark = key.mark(dir);
+		if mark.exists() {
 			tracing::warn!(
 				path = %path.display(),
 				"a launch died writing the metal binary archive: building pipelines without it"
@@ -267,6 +267,7 @@ impl Archive {
 			pending: Mutex::default(),
 			adding: AtomicBool::new(false),
 			path,
+			mark,
 			loaded,
 			hits: AtomicU64::new(0),
 			missed: AtomicU64::new(0),
@@ -425,7 +426,7 @@ impl Archive {
 
 	/// Writes the archive through a temporary file renamed over its own, so
 	/// a launch never opens half of one, marked while Metal writes it
-	/// ([`writing`]); a failure is logged and the pipelines are compiled
+	/// ([`Self::mark`]); a failure is logged and the pipelines are compiled
 	/// again next launch.
 	fn save(&self) {
 		let _span = tracing::debug_span!("metal_binary_archive_save").entered();
@@ -439,8 +440,7 @@ impl Archive {
 			let _ = std::fs::remove_file(&tmp);
 			let url =
 				NSURL::from_file_path(&tmp).ok_or_else(|| "no file URL for the archive".to_owned())?;
-			let mark = writing(&self.path);
-			std::fs::write(&mark, []).map_err(|error| error.to_string())?;
+			std::fs::write(&self.mark, []).map_err(|error| error.to_string())?;
 			// Flush any descriptors queued by recent compiles before writing,
 			// keeping a single write-lock acquisition through serialization.
 			let serialized = {
@@ -455,7 +455,7 @@ impl Archive {
 				self.raw.serializeToURL_error(&url)
 			};
 			// Metal returned: the next launch may write again.
-			std::fs::remove_file(&mark).map_err(|error| error.to_string())?;
+			std::fs::remove_file(&self.mark).map_err(|error| error.to_string())?;
 			serialized.map_err(|error| error.localizedDescription().to_string())?;
 			let bytes = std::fs::metadata(&tmp)
 				.map_err(|error| error.to_string())?
@@ -527,7 +527,7 @@ mod tests {
 	};
 	use stencil_thread::{Builder, Qos};
 
-	use super::{Archive, Due, Identity, Obj, STABLE_SUBMITS, Settle, kept, writing};
+	use super::{Archive, Due, Identity, Obj, STABLE_SUBMITS, Settle, kept};
 
 	const IDLE: Due = Due { log: false, save: false };
 
@@ -651,15 +651,16 @@ mod tests {
 	/// Metal crashed in `serializeToURL:error:` on macOS 15, leaving no
 	/// archive behind, so every launch compiled the same pipelines and
 	/// crashed writing them again. A launch that died writing the archive
-	/// leaves its mark, and the next keeps no archive; a write that
-	/// returned leaves none.
+	/// leaves its mark, and the next keeps no archive, in this app version's
+	/// folder or the next one's; a write that returned leaves none.
 	#[test]
 	fn a_launch_that_died_writing_the_archive_keeps_none_after() {
 		autoreleasepool(|_| {
 			let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-			let dir =
+			let root =
 				std::env::temp_dir().join(format!("stencil-metal-archive-died-{}", std::process::id()));
-			let _ = std::fs::remove_dir_all(&dir);
+			let _ = std::fs::remove_dir_all(&root);
+			let dir = root.join("1.0.0");
 			let open = || Archive::open_in(&device, MTLLanguageVersion::Version2_1, &dir);
 			let archive = open().expect("Metal makes binary archives");
 			archive.add_batch(&[Obj(test_pipeline(&device))]);
@@ -668,10 +669,15 @@ mod tests {
 			assert!(next.loaded > 0, "the next launch opens what the write kept");
 			drop(next);
 			// What a launch that died inside the write leaves.
-			std::fs::write(writing(&archive.path), []).unwrap();
+			std::fs::write(&archive.mark, []).unwrap();
 			assert!(open().is_none(), "the next launch builds its pipelines without the archive");
+			assert!(
+				Archive::open_in(&device, MTLLanguageVersion::Version2_1, &root.join("1.0.1"))
+					.is_none(),
+				"an app update keeps the mark"
+			);
 			drop(archive);
-			let _ = std::fs::remove_dir_all(&dir);
+			let _ = std::fs::remove_dir_all(&root);
 		});
 	}
 

@@ -207,6 +207,23 @@
    44pt hit areas, drawn a little smaller */
 @scope (:root.tn-touch:not(.tn-phone, .tn-desk)) {
 	:scope:is(html) {
+	/* The query takes the whole height of its row, not just the text.
+	   Snug pickers draw at 92%, so a 48px row gives a 44pt target. */
+	.sf-picker:not(.sq-bar) {
+		:is(.pk-head, .pk-colhead) > .pk-search {
+			height: 100%;
+		}
+		&.snug:not(.no-query) {
+			.pk-head,
+			&.sq-list .pk-colhead,
+			&.sq-list.sc-rail .pk-hacts {
+				height: 48px;
+			}
+			&.sq-list.sc-rail .pk-scopes {
+				padding-top: 54px;
+			}
+		}
+	}
 	#tabbar .tb-in {
 		height: auto;
 		min-height: 48px;

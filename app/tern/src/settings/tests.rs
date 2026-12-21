@@ -271,7 +271,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	assert_eq!(actions("ctrl+b"), Some([].as_slice()));
 	assert_eq!(loaded.font_size, FONT_RANGE.1);
 	assert_eq!(loaded.frames_queued, 1);
-	assert_eq!(loaded.theme, ThemePref::Light);
+	assert_eq!(loaded.theme, ThemePref::System);
 	assert_eq!(loaded.keymap, KeymapPreset::Tern);
 	assert_eq!(loaded.prompt(), Some(PromptStyle::Imported));
 	let parts = &loaded.prompt_parts;

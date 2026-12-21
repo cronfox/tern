@@ -51,7 +51,7 @@ impl App {
 		// Gemini, Qwen and OpenCode answer with the legacy `models` state.
 		if matches!(
 			request.what,
-			Pending::New(_) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork
+			Pending::New(..) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork
 		) && let Some(models) = legacy::Models::from_response(&result)
 		{
 			self.session.legacy = Some(models);
@@ -100,38 +100,46 @@ impl App {
 				},
 				Err(err) => self.malformed("initialize", &err),
 			},
-			Pending::New(keep) => match serde_json::from_value::<acp::NewSessionResponse>(result) {
-				Ok(r) => {
-					if self.session.id.is_some() {
-						// Only replace the old conversation once the agent accepts
-						// the switch. A rejected /new leaves it usable.
-						// A cancelled turn's answer may arrive after session/new.
-						// It cannot end a turn in the replacement session.
-						self.requests.forget(self.agent.client.as_ref(), |p| {
-							matches!(p, Pending::Prompt | Pending::Steer)
-						});
-						if self.prompts.turn.take().is_some() {
-							ui.raw(osc::IDLE);
+			Pending::New(keep, renewal) => {
+				match serde_json::from_value::<acp::NewSessionResponse>(result) {
+					Ok(r) => {
+						if self.session.id.is_some() {
+							// Only replace the old conversation once the agent accepts
+							// the switch. A rejected /new leaves it usable.
+							// A cancelled turn's answer may arrive after session/new.
+							// It cannot end a turn in the replacement session.
+							self.requests.forget(self.agent.client.as_ref(), |p| {
+								matches!(p, Pending::Prompt(_) | Pending::Steer)
+							});
+							if self.prompts.turn.take().is_some() {
+								ui.raw(osc::IDLE);
+							}
+							self.prompts.steering = None;
+							// The dropped turn's refused steer asks nothing of the new
+							// session.
+							self.sign_in.owed = false;
+							self.sign_in.offer = None;
+							self.transcript.start_session(keep);
+							ui.raw(&osc::title(self.name()));
 						}
-						self.prompts.steering = None;
-						self.prompts.sent = None;
-						self.transcript.start_session(keep);
-						ui.raw(&osc::title(self.name()));
-					}
-					let agent = &self.launch.agent;
-					let default = if agent.id == "agy"
-						&& agent.source == Source::BuiltIn
-						&& (self.session.started || self.launch.model.is_none())
-					{
-						std::env::home_dir()
-							.filter(|home| home.is_absolute())
-							.and_then(|home| crate::agy::default_model(&home))
-					} else {
-						None
-					};
-					self.adopt(ui, r.session_id, r.modes, r.config_options, default.as_deref());
-				},
-				Err(err) => self.malformed("session/new", &err),
+						if let Some(place) = renewal {
+							self.renewed(&r.session_id, place);
+						}
+						let agent = &self.launch.agent;
+						let default = if agent.id == "agy"
+							&& agent.source == Source::BuiltIn
+							&& (self.session.started || self.launch.model.is_none())
+						{
+							std::env::home_dir()
+								.filter(|home| home.is_absolute())
+								.and_then(|home| crate::agy::default_model(&home))
+						} else {
+							None
+						};
+						self.adopt(ui, r.session_id, r.modes, r.config_options, default.as_deref());
+					},
+					Err(err) => self.malformed("session/new", &err),
+				}
 			},
 			Pending::Load(id) => match serde_json::from_value::<acp::LoadSessionResponse>(result) {
 				Ok(r) => self.adopt(ui, id, r.modes, r.config_options, None),
@@ -185,8 +193,8 @@ impl App {
 			},
 			// An agent steered with another prompt answers the one before it
 			// `end_turn` at once: the turn ends with the last answer.
-			Pending::Prompt if self.prompting() => {},
-			Pending::Prompt => {
+			Pending::Prompt(_) if self.prompting() => {},
+			Pending::Prompt(_) => {
 				self.end_turn(ui, End::Response(result));
 			},
 			Pending::Authenticate => {
@@ -256,34 +264,47 @@ impl App {
 		let need = auth_need(&err);
 		let auth = need != AuthNeed::None;
 		match request.what {
-			Pending::Prompt if auth => {
+			// Another prompt carries the turn on: a steer that failed (or the
+			// prompt it was steered into) leaves it running. Refused for want
+			// of a sign-in, it asks for one once the turn settles.
+			Pending::Prompt(_) if self.prompting() => {
+				if auth {
+					self.owe_sign_in(err.clone());
+				}
+				self.transcript.notice(Tone::Error, err.message);
+			},
+			// The turn's own prompt, refused before the agent answered: taken
+			// back, to go again once signed in.
+			Pending::Prompt(Some(text)) if auth => {
 				self.transcript.retract();
 				self.prompts.turn = None;
 				self.status.settled = Some((osc::State::Idle, None));
 				ui.raw(osc::IDLE);
-				self.sign_in.resend = self.prompts.sent.take();
+				self.sign_in.resend = Some(text);
 				self.open_auth_for(&err, need);
 			},
-			// Another prompt carries the turn on: a steer that failed (or the
-			// prompt it was steered into) leaves it running.
-			Pending::Prompt if self.prompting() => {
-				self.transcript.notice(Tone::Error, err.message);
-			},
-			Pending::Prompt => {
+			// The last prompt out failed: the turn ends. A steer refused for
+			// want of a sign-in keeps what the turn's own prompt did, and asks
+			// for one.
+			Pending::Prompt(_) => {
+				if auth {
+					self.owe_sign_in(err.clone());
+				}
 				self.end_turn(ui, End::Failed { code: err.code, message: err.message });
 			},
-			Pending::New(_) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork if auth => {
+			Pending::New(..) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork if auth => {
 				self.sign_in.retry = Some(request);
 				self.open_auth_for(&err, need);
 			},
-			Pending::New(_) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork => {
+			Pending::New(..) | Pending::Load(_) | Pending::Resume(_) | Pending::Fork => {
+				self.open_failed(&request.what);
 				self.transcript.error(
 					stencil_i18n::tr!("app_answers.couldn_t_open_a_session", agent = self.name()),
 					Some(err.code.to_string()),
 					err.message,
 					Vec::new(),
 				);
-				if self.session.id.is_none() && !matches!(request.what, Pending::New(_)) {
+				if self.session.id.is_none() && !matches!(request.what, Pending::New(..)) {
 					self.new_session();
 				}
 			},
@@ -334,14 +355,14 @@ impl App {
 	fn request_cancelled(&mut self, ui: &mut Ui, request: Request) {
 		tracing::debug!(method = request.method, "a request was cancelled");
 		match request.what {
-			Pending::Prompt if !self.prompting() => self.end_turn(ui, End::Interrupted),
+			Pending::Prompt(_) if !self.prompting() => self.end_turn(ui, End::Interrupted),
 			Pending::Load(_) | Pending::Resume(_) => {
-				self.session.opening = None;
+				self.open_failed(&request.what);
 				if self.session.id.is_none() {
 					self.new_session();
 				}
 			},
-			Pending::New(_) | Pending::Fork if self.session.id.is_none() => {
+			Pending::New(..) | Pending::Fork if self.session.id.is_none() => {
 				self.transcript.notice(
 					Tone::Info,
 					stencil_i18n::tr!("app_answers.stopped_opening_the_session_new_starts_one")

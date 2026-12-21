@@ -45,7 +45,7 @@ end
 tern.command({
 	id = "say_hi",
 	title = "Say hi",
-	icon = "sparkle",
+	icon = "hello",
 	run = function(cx)
 		cx:toast("info", "Hello from a plugin", "hello.say_hi")
 	end,
@@ -223,7 +223,7 @@ end)
 tern.chrome.widget("greeting", {
 	name = "Greeting",
 	description = "Says hello to the focused pane",
-	icon = "sparkle",
+	icon = "wave",
 	styles = { "bar", "text" },
 	render = function(pane)
 		return {

@@ -123,6 +123,7 @@ tern.command: (def: CommandDef) -> ()
 type CommandDef = {
 	id: string,
 	title: string,
+	description: string?,
 	icon: string?,
 	group: string?,
 	keys: { string }?,
@@ -137,9 +138,10 @@ Adds a palette row and the action `plugin.<plugin>.<id>`, which key binds
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | ASCII letters, digits, `_` and `-`; not `bind` |
-| `title` | yes | Palette label |
+| `title` | yes | Label in the palette and Settings › Keyboard |
+| `description` | no | Hint under the command in Settings › Keyboard |
 | `icon` | no | A Tern icon name; unknown or absent shows `puzzle` |
-| `group` | no | Palette group (default: the plugin's `name`) |
+| `group` | no | Group in the palette and Settings › Keyboard (default: the plugin's localized `name`) |
 | `keys` | no | Default chords, each bound to the action as `tern.bind` would (`"cmd+shift+h"`, sequences `"ctrl+a>c"`) |
 | `available` | no | Called each time the palette lists rows; a falsy result hides the row. 4 ms budget, hook `available plugin.<plugin>.<id>`; an error hides the row |
 | `run` | yes | Runs the command, hook `command <id>`, 50 ms |
@@ -148,8 +150,9 @@ Raises ``tern.command: bad id `<id>` (letters, digits, `_` and `-`; not
 `bind`)``, and a conversion error when `title` is not a string or `run` is
 not a function.
 
-Registering an `id` again replaces the row; its `keys` are added to the
-binds already registered.
+Registering an `id` again replaces the row and its default `keys`: pass the
+keys again when re-registering, for example to update a label on a locale
+change.
 
 ```lua
 tern.command({
@@ -498,6 +501,7 @@ type WidgetCardRow = {
 	tabs: boolean?,
 	meter: number?,
 	chart: WidgetCardChart?,
+	slider: WidgetCardSlider?,
 }
 
 type WidgetCardChart = {
@@ -506,6 +510,15 @@ type WidgetCardChart = {
 	marks: { WidgetCardBar | number }?,
 	min: number?,
 	max: number?,
+}
+
+type WidgetCardSlider = {
+	value: number,
+	min: number?,
+	max: number?,
+	step: number?,
+	format: ("number" | "percent" | "duration")?,
+	unit: string?,
 }
 
 type WidgetCardBar = { value: number, label: string?, title: string?, tone: string? }
@@ -578,13 +591,13 @@ Resting the pointer on a widget (or clicking one without a `command`) shows
 its card: the widget's icon and name, then each line of `title` as a row,
 `Label: value` split in two. A view with `card` shows those rows instead,
 as Tern's own widgets do: a label, a text that may link, buttons, section
-headings, tabs, meters and bar charts.
+headings, tabs, meters, bar charts and sliders.
 
 | Row field | Meaning |
 | --- | --- |
-| `id` | The row's id, 1–64 characters: its buttons' events carry it as `row`, and the row's element carries it as `data-id`. Required with `actions` |
+| `id` | The row's id, 1–64 characters: its buttons' and its slider's events carry it as `row`, and the row's element carries it as `data-id`. Required with `actions` or `slider` |
 | `label` | Shown before the text, at most 200 characters; a heading row shows it quiet at its right |
-| `text` | Its text, at most 200 characters. Required unless the row has a `chart` or `tabs` |
+| `text` | Its text, at most 200 characters. Required unless the row has a `chart`, `tabs` or a `slider` |
 | `href` | A link the text opens as an `href` span in a plugin view does: ⌘-click (PC: Ctrl-click), or a plain click when Settings › General › Links › **Open links with** is **Click**. An `http`/`https` URL with a host (a browser block or the browser, per Settings › General › Links), a `file:` URL, or a `tern-<plugin>:` URL a [`tern.route.link`](#ternroutelink) handler claims |
 | `tone` | Tints the text (`"accent"`, `"muted"`, `"ok"`, `"warn"`, `"error"`); the row's `data-tone` |
 | `actions` | Up to 3 buttons after the text (6 with `tabs`), each `{ id, label, selected? }` (1–64 characters each). `selected = true` shows a button pressed (`aria-pressed`) |
@@ -592,6 +605,7 @@ headings, tabs, meters and bar charts.
 | `tabs` | `true` draws the row's `actions` as tabs across it, Tern's segmented control; the one with `selected = true` is current. A click delivers `widget_action` as a button's does, so the handler switches what the card shows and calls `tern.chrome.refresh` |
 | `meter` | A meter on its own line under the label and text: how full, 0–1 (clamped). Tone `"warn"` tints it, `"error"` reds it |
 | `chart` | A chart on its own line under the label and text ([below](#card-charts)) |
+| `slider` | A slider at the row's end, beside its label; on its own line under the text when the row has one ([below](#card-sliders)) |
 
 ##### Card charts
 
@@ -604,14 +618,54 @@ A row's `chart` draws the [`chart` element](../elements/motion.md#chart)'s `bars
 | `marks` | Up to 4 dashed lines across the chart (a budget, a target), each `{ value, title?, tone? }` or a bare number, titled like bars |
 | `min`, `max` | The domain: from `min` (default 0) to `max` (default the largest value or mark); finite numbers. A value past `max` draws full height |
 
+##### Card sliders
+
+A row's `slider` is Tern's slider over a track of steps, as a view's [`slider` element](../elements/input.md#slider) takes it, the value's text beside the track:
+
+| Slider field | Meaning |
+| --- | --- |
+| `value` | The value it shows (required), put on the nearest step |
+| `min`, `max` | The track, finite numbers: from `min` (default 0) to `max` (default 100, at least `min`) |
+| `step` | How far one step moves it, above 0 (default a hundredth of the span's order of magnitude: 1 over 0–100, 0.01 over 0–1). At most 1001 steps from `min` to `max` |
+| `format` | How the value reads: `"number"` (default, the step's decimals then `unit`), `"percent"` (`0.72` reads `72%`) or `"duration"` (milliseconds as `1.2 s`) |
+| `unit` | Shown after a `"number"` value, at most 64 characters |
+
+Letting the slider go after a click or a drag delivers
+`widget_action` with `act = "change"` and `value`, the step it ended on;
+the steps a drag passes on the way deliver nothing. The slider shows where
+it was let go until the view says otherwise, so a handler that stores the
+value and calls `tern.chrome.refresh` keeps them in step.
+
+```lua
+tern.chrome.widget("player", {
+	name = "Player",
+	render = function()
+		return { text = track, card = {
+			{ id = "volume", label = "Volume", slider = { value = volume, max = 1, step = 0.05, format = "percent" } },
+		} }
+	end,
+})
+
+tern.on("widget_action", function(ev, cx)
+	if ev.widget == "player" and ev.row == "volume" and ev.act == "change" then
+		volume = ev.value
+		player:set_volume(volume)
+		tern.chrome.refresh()
+	end
+end)
+```
+
 A card keeps its first 32 rows. A row that breaks these rules (no `text`
-without a `chart` or `tabs`, a field of the wrong type or over its length,
-an `href` of another scheme, more buttons than allowed, `tabs` without
-`actions`, buttons without the row's `id`, a chart without `series`, an
-unknown chart `kind`, more than 4 marks) is left out and logged in Tern's
-log; the rest of the view still shows. A `card` that isn't a list fails the
-render like any other field of the wrong type. A window whose Tern predates
-headings, tabs, meters and charts shows those rows' label and text only.
+without a `chart`, `tabs` or a `slider`, a field of the wrong type or over
+its length, an `href` of another scheme, more buttons than allowed, `tabs`
+without `actions`, buttons or a slider without the row's `id`, a chart
+without `series`, an unknown chart `kind`, more than 4 marks, a slider
+without `value`, with `max` below `min`, a `step` not above 0, over 1001
+steps or an unknown `format`) is left out and logged in Tern's log; the
+rest of the view still shows. A `card` that isn't a list fails the render
+like any other field of the wrong type. A window whose Tern predates
+headings, tabs, meters, charts and sliders shows those rows' label and text
+only.
 
 The card is `.wgc[data-widget="<plugin>/<id>"]`; each row is
 `.wgc-plugin-row[data-id="<id>"]` inside a `.wgc-plugin-rows` section, so a
@@ -620,13 +674,15 @@ The card is `.wgc[data-widget="<plugin>/<id>"]`; each row is
 A click on a button delivers `widget_action` to the half that offers the
 widget, as a canvas's buttons deliver `canvas_action` to its owner
 ([Events](events.md#widget_action)): `{ widget, row, act }`, the widget's
-id, the row's `id` and the button's `id`. In the window half, register
+id, the row's `id` and the button's `id`; a slider's release adds `value`
+([Card sliders](#card-sliders)). In the window half, register
 `tern.on("widget_action", function(ev, cx) ... end)`; the first truthy
 return takes the click, and when none does the window toasts `Nothing
 handles “<act>” here`. A host half's handlers get `(ev, cx: EffectCx)`
 ([Host API](api-host.md#ternon)), with `ev.window` the clicking window's
 key; a window attached to a host whose Tern predates widget actions shows
-that host's buttons disabled. The card stays open after a button's click,
+that host's buttons disabled, and one whose Tern predates card sliders its
+sliders. The card stays open after a button's click,
 so a handler that changes what the widget shows and calls
 [`tern.chrome.refresh`](#ternchromerefresh) updates the card in place.
 
@@ -1325,10 +1381,11 @@ sending, as do fields the table doesn't declare (`owner` included) and a
 images (no blob transport). State survives daemon restarts; reloading a
 plugin does not reset its canvases.
 
-Of clicks, only `action` events reach the owner, in the clicking window. Register
-`tern.on("canvas_action", function(ev, cx) ... end)` in a plugin. The
-first truthy return consumes the click; no handler or all falsy returns
-toast `Nothing handles “<act>” here`. Toggle and selection are local.
+Clicks and drag releases that send `action` events reach the owner in that
+window. Register [`canvas_action`](events.md#canvas_action) with
+`tern.on("canvas_action", function(ev, cx) ... end)`. The first truthy return
+consumes the action; no handler or all falsy returns toast
+`Nothing handles “<act>” here`. Toggle and selection are local.
 `cx.session:event(pane, {ev = "action", id = node, act = name})` delivers
 the same action without a pointer, after the calling handler returns, for
 example from a test command.
@@ -1376,7 +1433,7 @@ owned canvas after reload and a keyed status update handler. Install it
 with:
 
 ```sh
-tern plugin install github.com/stencil-hq/tern-sdk/plugins/examples/canvas
+tern plugin install github.com/stencil-hq/tern/sdk/plugins/examples/canvas
 ```
 
 For headless inspection, `carly last` displays the last tool result or
@@ -1557,7 +1614,7 @@ end
 | `focused()` | The focused pane's id, or `nil` |
 | `resolve(spec)` | The pane `spec` names, or `nil`: `"@focused"`, a pane id, an exact title, a title in any case, then a program name, parked panes included; among several matches, one in the active tab first, then one in any tab before a parked one |
 | `clear_alert(pane)` | Clears the pane's alert, by id or `resolve` spec, where it stands: its inbox entries and its tab's mark go and the focus stays, as when the user has dealt with it in the plugin's own view. `true` when it had an alert, `false` for none or an unknown pane |
-| `block_types()` | The block types this window can open on its current host, as `{kind, title, icon, palette, fullscreen}`: the native canvas, then every block of each Ready plugin there (`kind` is `"<plugin>.<block>"`; `palette` is whether the palette offers it, `fullscreen` whether the block has its tab to itself) |
+| `block_types()` | The block types this window can open on its current host, as `{kind, title, icon, palette, fullscreen}`: the native canvas, then every block of each Ready plugin there (`kind` is `"<plugin>.<block>"`; `palette` is whether the palette offers it, `fullscreen` whether the block has its tab to itself; `icon` is a Tern icon name, `puzzle` for a package's own icon) |
 
 ```lua
 local pane = cx.session:resolve("nvim")

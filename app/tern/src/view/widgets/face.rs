@@ -482,7 +482,12 @@ fn plugin_widget(cx: &Cx<'_>, placed: &Placed, plugin: &str, widget: &str) -> Fa
 		return Face::Blank(decl.name.clone());
 	};
 	let meter = Meter {
-		icon: view.icon.or_else(|| decl.icon.clone()).map(Glyph::Named),
+		// A render-time icon names Tern's icons only; the declared one may be the
+		// package's.
+		icon: view.icon.map_or_else(
+			|| decl.icon.clone().map(Glyph::Named),
+			|name| tern_surface::icons::named(&name).map(Glyph::Icon),
+		),
 		value: view.value,
 		series: view.series,
 		text: view.text,

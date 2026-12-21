@@ -1,7 +1,8 @@
-//! The keymap: which keys run which [`Action`], in three layers: the
+//! The keymap: which keys run which [`Action`], in four layers: the
 //! defaults ([`DEFAULTS`], then the editor's own tables), the preset of
 //! `settings.json`'s `keymap` (another terminal's defaults, [`presets`]),
-//! then its `keybinds` ([`crate::settings::Settings::keybinds`]).
+//! plugin shortcuts on free keys, then the user's
+//! `keybinds` ([`crate::settings::Settings::keybinds`]).
 //!
 //! A binding maps keys to actions in priority order; a press runs the first
 //! that applies where focus is (`keys::resolve`), else it goes on to the
@@ -1000,10 +1001,10 @@ pub struct Keymap {
 }
 
 impl Keymap {
-	/// The defaults with `settings`' preset over them, without its
-	/// `keybinds`: what the Keyboard page resets to.
-	pub fn defaults(settings: &Settings) -> Self {
-		Self::preset(settings.keyboard(), settings, &mut Vec::new())
+	/// The preset and `plugin` shortcuts, without user overrides:
+	/// what the Keyboard page resets to.
+	pub fn defaults(settings: &Settings, plugin: &[(String, String)]) -> Self {
+		Self::layered(settings.keyboard(), settings, plugin, &BTreeMap::new()).0
 	}
 
 	/// The defaults with `settings`' preset, the plugins' binds `plugin`
@@ -1021,12 +1022,28 @@ impl Keymap {
 		settings: &Settings,
 		plugin: &[(String, String)],
 	) -> (Self, Vec<String>) {
+		Self::layered(keyboard, settings, plugin, &settings.keybinds)
+	}
+
+	fn layered(
+		keyboard: Keyboard,
+		settings: &Settings,
+		plugin: &[(String, String)],
+		keybinds: &BTreeMap<String, Binding>,
+	) -> (Self, Vec<String>) {
 		let mut errors = Vec::new();
 		let mut map = Self::preset(keyboard, settings, &mut errors);
-		let plugins = plugin_layer(keyboard, &map, plugin);
-		map.over(plugins, Under::Dropped);
-		map.over(user_layer(keyboard, &settings.keybinds, &mut errors), Under::Dropped);
-		map.send_prefixes();
+		if !plugin.is_empty() {
+			let plugins = plugin_layer(keyboard, &map, plugin);
+			map.over(plugins, Under::Dropped);
+		}
+		if !keybinds.is_empty() {
+			map.over(user_layer(keyboard, keybinds, &mut errors), Under::Dropped);
+		}
+		// A plugin sequence can introduce a prefix just like a user's can.
+		if !plugin.is_empty() || !keybinds.is_empty() {
+			map.send_prefixes();
+		}
 		(map, errors)
 	}
 
@@ -1059,7 +1076,7 @@ impl Keymap {
 		}
 	}
 
-	/// [`Keymap::defaults`] for the modifiers `keyboard` reports; a bad
+	/// Built-in bindings and the preset on `keyboard`; a bad
 	/// prefix adds its message to `errors`.
 	fn preset(keyboard: Keyboard, settings: &Settings, errors: &mut Vec<String>) -> Self {
 		let spelled = prefix_spelled(keyboard, settings, errors);
@@ -1781,7 +1798,7 @@ pub fn shown_label(action: &Action) -> String {
 thread_local! {
 	/// The keymap in effect on this (the UI) thread.
 	static CURRENT: RefCell<Rc<Keymap>> =
-		RefCell::new(Rc::new(Keymap::defaults(&Settings::default())));
+		RefCell::new(Rc::new(Keymap::defaults(&Settings::default(), &[])));
 	/// The plugins' binds the keymap in effect layers ([`apply`]), which
 	/// editing `keybinds` measures against.
 	static PLUGIN: RefCell<Rc<[(String, String)]>> = RefCell::new(Rc::from([]));
@@ -1834,12 +1851,13 @@ pub fn unbind(settings: &mut Settings, keys: &[Shortcut], action: &Action) {
 	rebind(settings, keys, actions);
 }
 
-/// Gives `action` its default keys (the preset's, where it has them) back
+/// Gives `action` its default keys (including the plugins' bindings) back
 /// in `settings`' `keybinds` and takes it off every other: a default key of
 /// it bound to something else since runs its defaults again.
 pub fn reset(settings: &mut Settings, action: &Action) {
-	let defaults = Keymap::defaults(settings);
-	let current = Keymap::new(settings, &plugin_binds()).0;
+	let plugin = plugin_binds();
+	let defaults = Keymap::defaults(settings, &plugin);
+	let current = Keymap::new(settings, &plugin).0;
 	let mut touched: Vec<&[Shortcut]> = Vec::new();
 	for (keys, _) in current.binds().iter().chain(defaults.binds()) {
 		let differs = current.get(keys).contains(action) != defaults.get(keys).contains(action);
@@ -3026,7 +3044,15 @@ mod tests {
 		// The defaults the Keyboard page resets to send it too.
 		let tmux = preset(KeymapPreset::Tmux, "ctrl+a");
 		let twice = keybind_keys(tmux.keyboard(), "ctrl+a>ctrl+a").expect("parses");
-		assert_eq!(Keymap::defaults(&tmux).get(&twice), send(0x01));
+		assert_eq!(Keymap::defaults(&tmux, &[]).get(&twice), send(0x01));
+
+		// A plugin's sequence adds the same send-prefix binding to both
+		// maps. A user override of the pair changes only the live map.
+		let settings = user(&[("ctrl+^>ctrl+^", one("last_tab"))]);
+		let plugin = [("ctrl+^>c".into(), "plugin.hello.say_hi".into())];
+		let twice = keybind_keys(settings.keyboard(), "ctrl+^>ctrl+^").expect("parses");
+		assert_eq!(Keymap::defaults(&settings, &plugin).get(&twice), send(0x1e));
+		assert_eq!(Keymap::new(&settings, &plugin).0.get(&twice), [Action::LastTab]);
 	}
 
 	#[test]

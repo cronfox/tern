@@ -1,6 +1,8 @@
 //! Pointer handlers on the cells: presses, moves and releases selecting text,
 //! opening links, clicking markers and reporting the mouse to programs.
 
+use stencil_ui::PressFocus;
+
 use super::{wheel::scroll_by, *};
 
 /// How many viewport px a laid-out px of `node` covers: 1 but under a
@@ -141,6 +143,11 @@ const fn mouse_button(button: PointerButton) -> MouseButton {
 /// context menu, the middle button pastes and Back goes back too (a node
 /// with its own `menu` actions stopped the press before it got here).
 pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
+	// A native field embedded in a surface owns its text and gestures.
+	let focus = doc.input().press_focus();
+	if ev.button == PointerButton::Primary && matches!(focus, PressFocus::Field(_)) {
+		return;
+	}
 	let (plain, touch_select) = {
 		let p = policy(doc, root);
 		(p.plain_links, p.touch_select)
@@ -159,10 +166,13 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		} else
 		// Surface content keeps the press (its actions, text selection);
 		// keys still go to the program, so the press's default action must
-		// not move focus off the grid (it would blur: surface content has
-		// no text field of its own).
+		// not move focus off the grid.
 		if Grid::on_surface(ui, ev.target) {
-			grid.focus(ui);
+			// A press can still pan or activate an action while another
+			// field holds the keys through the release.
+			if focus != PressFocus::Preserve {
+				grid.focus(ui);
+			}
 			ev.keep_focus();
 			// The middle button pastes into the program (a chat's composer),
 			// the selections staying.

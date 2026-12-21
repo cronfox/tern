@@ -3061,6 +3061,37 @@ fn text_box_trim_cuts_a_line_to_its_cap_band() {
 }
 
 #[test]
+fn text_box_trim_keeps_the_cut_ink_inside_an_overflow_clip() {
+	// Ellipsized labels clip (`text-overflow` needs it); what the trim cut
+	// off (descenders) still draws.
+	let mut d = doc(
+		".u,.t{font:14px/20px sans-serif}.t{text-box:trim-both cap \
+		 alphabetic}.c{overflow:hidden;white-space:nowrap}.s{overflow:auto}",
+	);
+	let body = d.body();
+	let boxes = ["t c", "u c", "t s"].map(|class| {
+		let node = el(&mut d, body, Tag::Div, class);
+		d.append_text(node, "quipping");
+		node
+	});
+	d.flush();
+	let cap = metrics(&mut d, boxes[0]).cap_height;
+	let clip = |node| {
+		let g = crate::paint::geometry::BoxGeom::of(&d, node, Vec2::ZERO, Vec2::ZERO, 1.0);
+		(g.overflow_clip([true, true]).0, g.padding_box())
+	};
+	let (trimmed, padding) = clip(boxes[0]);
+	// The box snaps to whole px; its lines do not.
+	assert!((padding.h - cap).abs() <= 0.5, "the box is trimmed: {padding:?}");
+	close(trimmed.h, 20.0, "the clip spans the untrimmed line");
+	assert!(trimmed.y < padding.y && trimmed.bottom() > padding.bottom(), "{trimmed:?}");
+	let (untrimmed, padding) = clip(boxes[1]);
+	assert_eq!(untrimmed, padding, "untrimmed text clips at the padding box");
+	let (scroller, padding) = clip(boxes[2]);
+	assert_eq!(scroller, padding, "a scroller's lines move under its edge");
+}
+
+#[test]
 fn text_box_trim_cuts_only_the_outer_sides_of_a_paragraph() {
 	let mut d = text_box_doc("trim-both cap alphabetic");
 	let body = d.body();

@@ -585,7 +585,7 @@ different plugins run concurrently and in no defined order.
 | `title` | `(ev, cx: EffectCx)` | `{pane, title}` |
 | `pane_exited` | `(ev, cx: EffectCx)` | `{pane, status}` |
 | `process_exit` | `(ev, cx: EffectCx)` | `{pid, status, stdout, stderr, timed_out}` |
-| `widget_action` | `(ev, cx: EffectCx)` | `{widget, row, act, window?}`: a click on a button of one of this plugin's widget cards ([`tern.chrome.widget`](#ternchromewidget)) |
+| `widget_action` | `(ev, cx: EffectCx)` | `{widget, row, act, value?, window?}`: a click on a button of one of this plugin's widget cards, or the value a row's slider was let go at ([`tern.chrome.widget`](#ternchromewidget)) |
 | `message` | `(ev, cx: EffectCx) -> any` | `{data, window?}` and `ev:reply(value)`: a message from this plugin's window half ([below](#messages-from-the-window-half)) |
 | `unload` | `(cx: EffectCx)` | None |
 
@@ -818,8 +818,8 @@ where `render` runs and when:
   returns; windows hear only views that changed. It has a formatter's 4 ms
   budget, and a failure toasts in every window as `Plugin <name>: widget
   <id> failed`.
-- A click on a button of its card's rows
-  ([Widget cards](api-window.md#widget-cards)) reaches the `widget_action`
+- A click on a button of its card's rows, or a row's slider let go
+  ([Widget cards](api-window.md#widget-cards)), reaches the `widget_action`
   handlers here ([`tern.on`](#ternon)), with the clicking window's key as
   `ev.window`.
 

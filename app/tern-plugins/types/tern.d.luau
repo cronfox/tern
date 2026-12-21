@@ -772,7 +772,7 @@ export type Columns = {
 }
 
 --- An event from a node of a block or lens view (`{ev = "action", act = …, …}`). Blocks get only
---- action/select/activate/change/toggle/focus/edit/undo/scroll, and `send` (`id`, `text`: a prompt Tern submits into editor
+--- action/select/activate/change/input/toggle/focus/edit/undo/scroll/range, and `send` (`id`, `text`: a prompt Tern submits into editor
 --- `id`) once they list the "send" feature; lens events are not filtered. An action name containing
 --- `=` is split into `act` and `value`; `mods` lists `shift`/`ctrl`/`alt`/`meta`, present only when a modifier was
 --- held. `change` comes from a clicked `tern.ui.el` checkbox/radio (`id`, `name`, `value`, `checked`)
@@ -786,6 +786,10 @@ export type UiEvent = {
 	id: string?,
 	--- `action`: the action's name, up to its first `=`.
 	act: string?,
+	--- `range`: first requested picker entry, zero-based. On `edit`, a text offset instead.
+	from: number?,
+	--- `range`: one past the last requested entry. On `edit`, a text offset instead.
+	to: number?,
 	--- What was picked inside `id`: a list item, a table row, or the child a `drag` container moved or a `drop`
 	--- node took (that child's id).
 	item: string?,
@@ -1687,7 +1691,7 @@ export type WidgetSpec = {
 	name: string,
 	--- What it shows, under its name in the editor.
 	description: string?,
-	--- Named icon drawn before it; raises when unknown.
+	--- Named icon drawn before it: the package's own (`[icons]`) first, then Tern's; raises when unknown.
 	icon: string?,
 	--- The styles the user may pick, the first the default; default `{ "text" }`. Raises on an unknown word.
 	styles: { WidgetStyle }?,
@@ -1720,12 +1724,12 @@ export type WidgetView = {
 
 --- A row of a widget's hover card.
 export type WidgetCardRow = {
-	--- The row's id (1–64 characters): its buttons' `widget_action` events carry it as `row`, and its element
-	--- `data-id`. Required with `actions`.
+	--- The row's id (1–64 characters): its buttons' and its slider's `widget_action` events carry it as `row`,
+	--- and its element `data-id`. Required with `actions` or `slider`.
 	id: string?,
 	--- Label before the text (≤ 200 characters); a heading row's shows quiet at its right.
 	label: string?,
-	--- Its text (≤ 200 characters). Required unless the row has a `chart` or `tabs`.
+	--- Its text (≤ 200 characters). Required unless the row has a `chart`, `tabs` or a `slider`.
 	text: string?,
 	--- Link the text opens as a plugin view's `href` span does (⌘-click, PC Ctrl-click): an http(s) URL with a
 	--- host, a `file:` URL, or a `tern-<plugin>:` URL `tern.route.link` handlers claim.
@@ -1742,6 +1746,9 @@ export type WidgetCardRow = {
 	meter: number?,
 	--- A chart on a line under the label and text.
 	chart: WidgetCardChart?,
+	--- A slider at the row's end (on a line under the text when the row has one): letting it go after a click or
+	--- a drag delivers `widget_action` with `act = "change"` and the step's `value`.
+	slider: WidgetCardSlider?,
 }
 
 --- A button of a widget card's row: a click delivers `widget_action` to the plugin.
@@ -1767,6 +1774,25 @@ export type WidgetCardChart = {
 	max: number?,
 }
 
+--- A slider on a widget card's row, as a view's `slider` element takes its track: a value on `min`..`max`
+--- in `step`s, its text beside the track. A slider over more than 1001 steps leaves the row out.
+export type WidgetCardSlider = {
+	--- The value it shows (put on the nearest step).
+	value: number,
+	--- The track's lowest value (default 0).
+	min: number?,
+	--- The track's highest value (default 100; at least `min`).
+	max: number?,
+	--- How far one step moves it (above 0; default a hundredth of the span's order of magnitude: 1 over 0–100,
+	--- 0.01 over 0–1).
+	step: number?,
+	--- How the value reads: `"number"` (default; the step's decimals, then `unit`), `"percent"` (0.72 reads
+	--- `72%`) or `"duration"` (milliseconds as `1.2 s`).
+	format: ("number" | "percent" | "duration")?,
+	--- Unit after a `"number"` value (≤ 64 characters).
+	unit: string?,
+}
+
 --- A bar of a widget card's chart, or a mark across it.
 export type WidgetCardBar = {
 	value: number,
@@ -1778,15 +1804,17 @@ export type WidgetCardBar = {
 	tone: string?,
 }
 
---- A click on a button of a widget's card (`tern.on("widget_action", …)`): in the half that offers the
---- widget (the window half when both do).
+--- A click on a button of a widget's card, or the value its slider was let go at
+--- (`tern.on("widget_action", …)`): in the half that offers the widget (the window half when both do).
 export type WidgetActionEvent = {
 	--- The widget's id within the plugin.
 	widget: string,
 	--- The row's `id`.
 	row: string,
-	--- The button's `id`.
+	--- The button's `id`; `"change"` for the row's slider.
 	act: string,
+	--- The value the row's slider ended on; nil for a button.
+	value: number?,
 	--- Host only: the key of the window it came from, when known.
 	window: string?,
 	--- Host only: the sending client's connection, when known (see `PaneEvent.client`).
@@ -1871,7 +1899,9 @@ export type CommandDef = {
 	id: string,
 	--- Palette label.
 	title: string,
-	--- Named icon.
+	--- Optional hint in Settings › Keyboard.
+	description: string?,
+	--- Named icon: the package's own (`[icons]`) first, then Tern's; unknown is `puzzle`.
 	icon: string?,
 	--- Palette group (default: the plugin name).
 	group: string?,
@@ -2225,7 +2255,7 @@ export type CanvasInfo = {
 	dock: Node?,
 }
 
---- A canvas click delivered only to the owner's handlers in this window.
+--- A canvas action delivered only to the owner's handlers in this window.
 export type CanvasAction = {
 	--- Canvas pane.
 	pane: number,
@@ -2237,10 +2267,12 @@ export type CanvasAction = {
 	title: string?,
 	--- Purpose and authorized actions.
 	about: string?,
-	--- Clicked node id.
+	--- Action node id: the container on reorder, or the target on drop.
 	node: string,
-	--- Optional event value.
-	value: string?,
+	--- Item id when the action names one, including the moved child's id on reorder or drop.
+	item: string?,
+	--- Action value: a 0-based index on reorder, "before" or "after" on drop.
+	value: (string | number)?,
 	--- Held modifiers.
 	mods: { string }?,
 	--- Creating owner.
@@ -2266,7 +2298,7 @@ export type BlockTypeInfo = {
 	kind: string,
 	--- Display title.
 	title: string,
-	--- Named icon.
+	--- Tern icon name; a package's own icon reads `puzzle`.
 	icon: string,
 	--- Whether the palette offers creation.
 	palette: boolean,

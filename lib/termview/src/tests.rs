@@ -742,6 +742,46 @@ fn extended_function_keys_reach_the_program() {
 	assert!(sent.lock().ends_with(b"\x1b[57376;9u"));
 }
 
+/// A Hangul input method ends its composition on ⌃A, then passes the key on
+/// as `moveToBeginningOfParagraph:`: the program gets the syllable, then ^A.
+/// A ⌃ chord it keeps (a Japanese input method's ⌃K to katakana) sends
+/// nothing.
+#[test]
+fn a_control_chord_ending_a_composition_reaches_the_program_after_it() {
+	use stencil_ui::{EditCommand, InputEvent, Physical};
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	let body = doc.body();
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let screen = stencil_term::Screen::new(80, 24);
+	let inbox = stencil_term::Inbox::new();
+	let term = Rc::new(RefCell::new(Terminal::remote(screen, Recorder(sent.clone()), &inbox)));
+	let handle = GridHandle::mount(&mut doc, body, term);
+	handle.with_grid(&mut doc, |grid, doc| {
+		grid.set_options(doc, Options { keyboard: Keyboard::Apple, ..Options::default() });
+	});
+	let input = handle.get(&doc).unwrap().input();
+	doc.focus(input);
+	let ctrl = Modifiers { secondary: true, ..Modifiers::default() };
+	let down =
+		|key| InputEvent::KeyDown { key, mods: ctrl, repeat: false, physical: Physical::default() };
+	let preedit = |text: &str| InputEvent::Preedit { text: text.into(), cursor: None };
+
+	doc.handle_input(preedit("한"));
+	assert!(!doc.handle_input(down(Key::Char('a'))), "the input method has it first");
+	doc.handle_input(preedit(""));
+	doc.handle_input(InputEvent::Text("한".into()));
+	assert!(doc.handle_input(InputEvent::Command(EditCommand::MoveLineStart { extend: false })));
+	assert_eq!(sent.lock().as_slice(), "한\x01".as_bytes());
+
+	sent.lock().clear();
+	doc.handle_input(preedit("か"));
+	doc.handle_input(down(Key::Char('k')));
+	doc.handle_input(preedit("カ"));
+	assert!(sent.lock().is_empty(), "the composition goes on");
+}
+
 #[test]
 fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 	<stencil_effects::Effects as stencil_ui::Plugin>::register();

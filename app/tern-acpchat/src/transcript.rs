@@ -550,6 +550,22 @@ impl Transcript {
 		self.reset(0);
 	}
 
+	/// Sets the entries aside for a `session/load` that replays the
+	/// conversation from empty, leaving this as [`Transcript::clear`] would;
+	/// [`Transcript::put_back`] restores them should the load fail.
+	pub fn set_aside(&mut self) -> Self {
+		let replay = Self { next: self.next, session: self.session.clone(), ..Self::default() };
+		std::mem::replace(self, replay)
+	}
+
+	/// Puts back the entries [`Transcript::set_aside`] took, dropping what
+	/// replayed since. Entry ids keep counting, so none comes back reused.
+	pub fn put_back(&mut self, kept: Self) {
+		let next = self.next;
+		*self = kept;
+		self.next = next;
+	}
+
 	fn reset(&mut self, keep: usize) {
 		self.items.truncate(keep);
 		self.rewind_prefix = self.items.len();

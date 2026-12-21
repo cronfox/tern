@@ -1368,4 +1368,39 @@ mod tests {
 		keys::run(&mut app, Action::Tab(1));
 		assert_eq!(app.session.nav.active, own[1]);
 	}
+
+	/// A double click on a tab's row opens its rename field.
+	#[test]
+	fn double_clicking_a_row_opens_rename_popover() {
+		use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton};
+
+		let settings = Settings { tabs: TabOrientation::Vertical, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1024.0, 600.0, 1.0);
+		app.render();
+		app.ui.update(1000.0);
+		let id = app.session.tabs[0].id;
+		let c = app
+			.ui
+			.rect(row(&app, id).expect("the tab's row"))
+			.raw()
+			.center();
+		let (pointer, mods, button) = (Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+		for clicks in [1, 2] {
+			app.ui.handle_input(InputEvent::PointerDown {
+				x: c.x,
+				y: c.y,
+				button,
+				clicks,
+				pointer,
+				mods,
+			});
+			app.drain_deferred();
+			app.ui
+				.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
+			app.drain_deferred();
+			app.render();
+		}
+		assert!(super::super::menus::editing(&app), "a double click opens the rename field");
+	}
 }

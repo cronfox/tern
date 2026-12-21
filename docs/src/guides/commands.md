@@ -27,16 +27,19 @@ through a bound chord, clicked as a status segment, or named in the user's
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | ASCII letters, digits, `_` and `-`; not `bind`. The action name is `plugin.<plugin>.<id>`. |
-| `title` | yes | The palette label. |
-| `icon` | no | A Tern icon name (`file`, `terminal`, `sparkle`, `branch`, …). Absent or unknown: `puzzle`. |
-| `group` | no | The palette group. Default: the manifest `name`. |
+| `title` | yes | The label in the palette and Settings › Keyboard. |
+| `description` | no | A hint under the command in Settings › Keyboard. |
+| `icon` | no | A Tern icon name (`file`, `terminal`, `sparkle`, `branch`, …), or one of the package's own ([`[icons]`](../reference/manifest.md#icons)), which wins. Absent or unknown: `puzzle`. |
+| `group` | no | The group in the palette and Settings › Keyboard. Default: the localized manifest `name`. |
 | `keys` | no | Default chords, added to the plugin bind layer exactly as `tern.bind` adds them. |
 | `available` | no | `fn(cx) -> boolean`: whether the row shows now. |
 | `run` | yes | `fn(cx)`: what the command does. |
 
 A bad `id` raises at the call: `tern.command: bad id`. Registering an id the
-plugin already registered replaces that row; chords from the earlier
-registration's `keys` stay bound.
+plugin already registered replaces that row and its default `keys`. Pass the
+keys again when updating a label on a locale change. Settings search matches
+the title, description and action name. Reset restores the plugin's shortcuts
+on keys the preset leaves free.
 
 `available` runs each time the palette lists the plugin's rows, under the
 4 ms formatter budget. Any value other than `nil` or `false` shows the row. An

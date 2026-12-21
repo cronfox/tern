@@ -132,6 +132,7 @@ pub(crate) use field::input_scroll;
 pub use field::{FieldBehavior, FieldHighlight, FieldIdentity, FieldMetrics, FieldSpan};
 pub(crate) use handles::paint as paint_handles;
 pub use host_text::{FieldLine, FieldLinesKey, HostText};
+pub use pointer::PressFocus;
 pub use scroll::{ScrollBehavior, ScrollBlock};
 pub(crate) use scroll::{align_axis, programmatic_scroller};
 pub(crate) use select::Bounds;
@@ -1293,6 +1294,12 @@ impl InputState {
 		self.press.map(|press| press.button)
 	}
 
+	/// Which text input, if any, owns the primary press. Containers that
+	/// normally take the keys defer to a field or its accessories.
+	pub fn press_focus(&self) -> PressFocus {
+		self.press.map_or_default(|press| press.focus)
+	}
+
 	/// The pointer behind the press [`InputState::pressed`] reports and its
 	/// last position in viewport CSS px (the press point, updated by its
 	/// moves; drivers synthesize a swallowed touch release there).
@@ -1499,6 +1506,8 @@ enum Drag {
 struct Press {
 	/// Element the press hit.
 	target:   NodeId,
+	/// The field or accessory identified before capture handlers run.
+	focus:    PressFocus,
 	/// Element receiving moves and the release.
 	capture:  NodeId,
 	/// Capture was set with [`Document::set_pointer_capture`].

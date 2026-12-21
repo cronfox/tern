@@ -12,9 +12,9 @@
 //!   finger (`--ph-dy`, `.ph-held`); released past [`phone_sheet::DISMISS`] (or
 //!   flung) it sends the picker's escape action, pulled up past
 //!   [`phone_sheet::RAISE`] a medium sheet goes large (`.ph-up`, as a tap on
-//!   the search pill does). The head's esc keycap is the Done capsule; the
-//!   search moves under the head as a 40px pill, the scopes become a segmented
-//!   control (`div.pk-seg`: Models | Roles for omp's model hub) or a chip row.
+//!   the search field does). Done sits at the end of the head, the search has a
+//!   44pt touch target, and scopes become a segmented control (`div.pk-seg`:
+//!   Models | Roles for omp's model hub) or a chip row.
 //! - **Rows.** 52px for one line, 64px for two ([`super::picker`]'s row
 //!   heights): tags and facts move from the label's line and the columns to a
 //!   second line (`div.pk-l2`, [`row`]). A tap applies the row at once
@@ -425,6 +425,7 @@ pub(super) fn build(cx: &mut Cx<'_>, id: &str, f: Frame) -> Phone {
 	ui.add_class(seg, "pk-seg");
 	ui.add_class(seg, "sf-hidden");
 	ui.set_attr(seg, "role", "tablist");
+	ui.set_attr(seg, "data-preserve-focus", true);
 	ui.insert_before(f.sheet, seg, after);
 	ui.insert_before(f.sheet, f.search, after);
 	ui.set_attr(f.search, "data-pk", "ph-search");
@@ -1503,7 +1504,7 @@ fn pointer(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 			let on_sheet_head = ui
 				.inclusive_ancestors(ev.target)
 				.any(|n| n == ph.grab || ui.parent(ph.f.title) == Some(n));
-			if on_sheet_head && ui.closest(ev.target, "button").is_none() {
+			if on_sheet_head && ui.closest(ev.target, "button,[role=searchbox]").is_none() {
 				ph.drag = Some(Drag { from: ev.y, at: ev.y, t: now, v: 0.0 });
 				ev.prevent();
 			}

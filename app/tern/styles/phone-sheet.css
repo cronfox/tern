@@ -232,7 +232,9 @@
 		overflow-y: auto;
 		overscroll-behavior-y: contain;
 		scrollbar-width: none;
-		padding-bottom: max(16px, calc(var(--tn-home) * 0.6));
+		--ps-body-pad: max(16px, calc(var(--tn-home) * 0.6));
+		padding-bottom: var(--ps-body-pad);
+		scroll-padding: 12px 0 var(--ps-body-pad);
 		touch-action: pan-y;
 		animation: psContentIn 0.25s var(--out) 40ms backwards;
 	}
@@ -241,7 +243,10 @@
 		touch-action: none;
 	}
 	.ps-sheet.has-foot .ps-body {
-		padding-bottom: calc(var(--ps-foot-pad) + 74px);
+		/* Start with one primary action. The sheet measures the actual foot:
+		   reserve that room both at the end of the page and on field reveal. */
+		--ps-foot-height: calc(var(--ps-foot-pad) + 62px);
+		--ps-body-pad: calc(var(--ps-foot-height) + 12px);
 	}
 	.ps-page[hidden] {
 		display: none;

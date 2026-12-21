@@ -239,7 +239,7 @@ fn deliver_canvas_action(
 	let text = canvas.node_text(node).unwrap_or_default();
 	let payload = json!({
 		"pane": pane, "owner": canvas.owner, "act": act, "node": node,
-		"value": event.get("value"), "mods": event.get("mods"),
+		"item": event.get("item"), "value": event.get("value"), "mods": event.get("mods"),
 		"text": text, "title": canvas.title, "about": canvas.about,
 	});
 	if canvas.owner == "carly" {
@@ -325,7 +325,7 @@ pub fn canvas_event(app: &mut Tern, pane: u64, event: serde_json::Value) {
 	}
 	let payload = json!({
 		"pane": pane, "owner": "carly", "act": act, "node": node,
-		"value": event.get("value"), "mods": event.get("mods"),
+		"item": event.get("item"), "value": event.get("value"), "mods": event.get("mods"),
 		"text": text, "title": field("title"), "about": field("about"),
 	});
 	crate::view::carly::act(app, pane, &payload.to_string());
@@ -614,13 +614,15 @@ pub struct LinkRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
 	/// Its action name, `plugin.<plugin>.<id>`.
-	pub action: String,
+	pub action:      String,
 	/// The row's label.
-	pub title:  String,
-	/// Its icon's name (`tern_surface::icons::named`).
-	pub icon:   String,
+	pub title:       String,
+	/// The command's hint in Settings › Keyboard.
+	pub description: Option<String>,
+	/// Its icon's name (`tern_surface::icons::resolve`).
+	pub icon:        String,
 	/// The group it lists under (default: the plugin's name).
-	pub group:  String,
+	pub group:       String,
 }
 
 /// A segment a plugin's `tern.chrome.status` formatter added; the `status`
@@ -666,7 +668,7 @@ pub struct WidgetDecl {
 	pub name:        String,
 	/// What it shows, for the gallery; empty when none.
 	pub description: String,
-	/// Its icon's name (`tern_surface::icons::named`).
+	/// Its icon's name (`tern_surface::icons::resolve`).
 	pub icon:        Option<String>,
 	/// The styles it offers: never empty, the first its default.
 	pub styles:      Vec<crate::widgets::Style>,
@@ -784,8 +786,25 @@ pub fn widget_acts(
 		.is_some_and(|host| app.session.runs_widget_actions(host.id))
 }
 
-/// A click on a button of plugin `plugin`'s widget card (`action`) with
-/// `pane` focused.
+/// Whether the value plugin `plugin`'s widget `widget`'s card sliders are
+/// let go at reaches the plugin with `pane` focused, as [`widget_acts`]
+/// for buttons ([`crate::session::Session::runs_widget_sliders`]: a daemon
+/// older than the sliders does not hear it).
+pub fn widget_slides(
+	app: &crate::view::Tern,
+	plugin: &str,
+	widget: &str,
+	pane: Option<&PaneInput>,
+) -> bool {
+	if app.plugins.offers(plugin, widget) {
+		return true;
+	}
+	widget_host(app, plugin, widget, pane)
+		.is_some_and(|host| app.session.runs_widget_sliders(host.id))
+}
+
+/// A click on a button of plugin `plugin`'s widget card, or the value its
+/// slider was let go at (`action`), with `pane` focused.
 ///
 /// It goes to the plugin's window half when that offers the widget (its
 /// `widget_action` handlers, the first truthy result taking it; none

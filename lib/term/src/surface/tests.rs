@@ -746,11 +746,13 @@ fn each_focus_op_onto_no_field_ends_typing_even_when_the_focus_stays_empty() {
 		json!([
 			["add", "ed", "s1", null, {"id": "ed", "k": "editor", "p": {"text": ""}}],
 			["add", "q", "s1", null, {"id": "q", "k": "input", "p": {"text": ""}}],
+			["add", "code", "s1", null, {"id": "code", "k": "otp"}],
 			["add", "t", "s1", null, {"id": "t", "k": "text", "p": {"text": "hi"}}],
 			["focus", "ed"]
 		]),
 	);
 	assert_eq!(frame(&mut s, json!([["focus", "q"]])), start, "a field keeps typing");
+	assert_eq!(frame(&mut s, json!([["focus", "code"]])), start, "a code keeps typing");
 	assert_eq!(frame(&mut s, json!([["focus", null]])), start + 1);
 	assert_eq!(doc_of(&s).focus(), None);
 	assert_eq!(frame(&mut s, json!([["focus", null]])), start + 2, "already empty: ends it again");

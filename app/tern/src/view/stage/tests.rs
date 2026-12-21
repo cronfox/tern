@@ -1611,6 +1611,129 @@ fn expanded_draft_is_preserved_when_sleeping_pane_tab_hides() {
 }
 
 #[test]
+fn moving_a_sleeping_panes_session_wakes_it_with_a_queued_move() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let target = dir.path().to_path_buf();
+	let Asleep { mut app, pane, .. } = asleep();
+	app.session.pane_mut(pane).unwrap().dir.path = target.clone();
+	super::super::picker::open_browse(&mut app, super::super::picker::Browse::MoveSession);
+	super::super::picker::choose_selected(&mut app, false);
+	assert!(waking(&app, pane), "picking a folder wakes the sleeping pane");
+	let queued = app.session.pane_mut(pane).unwrap().wake_queue().take();
+	assert_eq!(queued.len(), 1);
+	match &queued[0] {
+		crate::session::WakeInput::Move(dir) => {
+			assert_eq!(dir, target.to_string_lossy().as_ref());
+		},
+		_ => panic!("expected queued session move"),
+	}
+}
+
+#[test]
+fn sleeping_session_move_waits_for_ready_composer_and_targets_the_woken_composer() {
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	let dir = tempfile::tempdir().expect("temp dir");
+	let target = dir.path().to_path_buf();
+	let Asleep { mut app, pane, .. } = asleep();
+	let session_var =
+		format!("\x1b]1337;SetUserVar=tern_acp_session={}\x07", STANDARD.encode(b"claude:s1"));
+	{
+		let p = app.session.pane_mut(pane).unwrap();
+		p.dir.path = target.clone();
+		p.term
+			.as_mut()
+			.unwrap()
+			.screen_mut()
+			.feed(session_var.as_bytes());
+	}
+
+	super::super::picker::open_browse(&mut app, super::super::picker::Browse::MoveSession);
+	super::super::picker::choose_selected(&mut app, false);
+	assert!(waking(&app, pane));
+
+	let mut screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config {
+		surfaces: true,
+		..stencil_term::Config::default()
+	});
+	// First frame: dock and composer exist (readonly, not yet sendable) before
+	// focus or `tern_acp_session` arrives.
+	screen.feed(
+		b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"claude\",\"features\":[\"edit\",\"send\"]}\x1b\\",
+	);
+	screen.feed(b"\x1b_tsp;o;{\"id\":\"acp\",\"mode\":\"inline\",\"role\":\"omp.session\"}\x1b\\");
+	screen.feed(
+		b"\x1b_tsp;f;{\"sf\":\"acp\",\"s\":1,\"ops\":[\
+			[\"add\",\"dock\",\"acp\",null,{\"id\":\"dock\",\"k\":\"col\",\"c\":[\
+				{\"id\":\"dock.composer.editor\",\"k\":\"col\",\"p\":{\"composerPart\":\"composer\"},\"c\":[\
+					{\"id\":\"dock.composer.editor.line.input\",\"k\":\"editor\",\"p\":{\"text\":\"\",\"readonly\":true,\"sendable\":false}}\
+				]}\
+			]}]\
+		]}\x1b\\",
+	);
+	let (term, rx) = capture_terminal(screen);
+	{
+		let p = app.session.pane_mut(pane).unwrap();
+		p.hibernated = false;
+		p.waking = false;
+		p.install_mirror(term);
+	}
+
+	// Frame 1 (no focus, no tern_acp_session): must wait instead of failing
+	// target verification and canceling the queued move.
+	app.session.poll();
+	let p = app.session.pane(pane).unwrap();
+	assert!(p.wake_error.is_none());
+	assert!(p.handing_over());
+	assert!(captured_events(&rx.drain().flatten().collect::<Vec<u8>>()).is_empty());
+
+	// Frame 2 (focused, still readonly / unsendable): still waits.
+	app.session
+		.pane_mut(pane)
+		.unwrap()
+		.term
+		.as_mut()
+		.unwrap()
+		.screen_mut()
+		.feed(
+			b"\x1b_tsp;f;{\"sf\":\"acp\",\"s\":2,\"ops\":[[\"focus\",\"dock.composer.editor.line.input\"]]}\x1b\\",
+		);
+	app.session.poll();
+	let p = app.session.pane(pane).unwrap();
+	assert!(p.wake_error.is_none());
+	assert!(p.handing_over());
+	assert!(captured_events(&rx.drain().flatten().collect::<Vec<u8>>()).is_empty());
+
+	// Session adopted: `tern_acp_session` is announced and composer becomes
+	// writable and sendable; the queued `session.move` replays against the
+	// woken surface's composer node.
+	let screen = app
+		.session
+		.pane_mut(pane)
+		.unwrap()
+		.term
+		.as_mut()
+		.unwrap()
+		.screen_mut();
+	screen.feed(session_var.as_bytes());
+	screen.feed(
+		b"\x1b_tsp;f;{\"sf\":\"acp\",\"s\":3,\"ops\":[[\"set\",\"dock.composer.editor.line.input\",{\"readonly\":false,\"sendable\":true}]]}\x1b\\",
+	);
+	app.session.poll();
+	let p = app.session.pane(pane).unwrap();
+	assert!(p.wake_error.is_none());
+	assert!(!p.handing_over());
+	let bytes: Vec<u8> = rx.drain().flatten().collect();
+	let events = captured_events(&bytes);
+	assert_eq!(events.len(), 1);
+	assert_eq!(events[0]["ev"], "action");
+	assert_eq!(events[0]["sf"], "acp");
+	assert_eq!(events[0]["id"], "dock.composer.editor");
+	assert_eq!(events[0]["act"], "session.move");
+	assert_eq!(events[0]["value"], target.to_string_lossy().as_ref());
+}
+
+#[test]
 fn unchanged_pane_header_does_not_repatch_dom_on_repeat_render() {
 	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));

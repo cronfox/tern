@@ -9,7 +9,7 @@ authors = [{ name = "Stencil Labs, Inc." }]
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/stencil-hq/tern-sdk"
+Repository = "https://github.com/stencil-hq/tern"
 
 [dependency-groups]
 dev = ["pytest>=8"]

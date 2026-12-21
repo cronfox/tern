@@ -2660,8 +2660,8 @@ impl Daemon {
 				}
 			},
 			Request::SharedHosts => self.shared_hosts(from),
-			Request::WidgetAction { plugin, widget, row, act } => {
-				let action = tern_plugins::widget::WidgetAction { widget, row, act };
+			Request::WidgetAction { plugin, widget, row, act, value } => {
+				let action = tern_plugins::widget::WidgetAction { widget, row, act, value };
 				self.widget_action(from, &plugin, action);
 			},
 			Request::PluginMessage { ticket, plugin, data } => {

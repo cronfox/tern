@@ -5,8 +5,8 @@
    "license": "MIT",
    "repository": {
       "type": "git",
-      "url": "git+https://github.com/stencil-hq/tern-sdk.git",
-      "directory": "typescript"
+      "url": "git+https://github.com/stencil-hq/tern.git",
+      "directory": "sdk/typescript"
    },
    "files": [
       "dist",

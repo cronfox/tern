@@ -188,6 +188,45 @@ pub struct Launch {
 	pub end_on_success: bool,
 }
 
+impl Launch {
+	/// The program and arguments to spawn, and the shell command a window
+	/// can run again. Resolve the CLI words against the very shell we start.
+	pub(super) fn resolve(
+		&self,
+		shell: String,
+		words: &[String],
+	) -> (String, Vec<String>, Option<String>) {
+		let command = match words {
+			[] => self.command.clone(),
+			[program, args @ ..]
+				if !args.is_empty() && crate::profile::shell_name(&shell) == "cmd" =>
+			{
+				// Plain words still work with cmd's builtins and batch commands.
+				// Otherwise let ConPTY quote the actual argv for CreateProcessW:
+				// cmd would interpret operators even inside POSIX single quotes.
+				if words.iter().all(|word| {
+					!word.is_empty()
+						&& word
+							.bytes()
+							.all(|b| b.is_ascii_alphanumeric() || b"@+=:,./_-".contains(&b))
+				}) {
+					Some(words.join(" "))
+				} else {
+					return (program.clone(), args.to_vec(), None);
+				}
+			},
+			words => match super::state::Flavor::of(&shell) {
+				Some(flavor) => flavor.command_line(words),
+				None => crate::browse::command_line(words),
+			},
+		};
+		let args = command
+			.as_deref()
+			.map_or_else(Vec::new, |line| crate::profile::command_args(&shell, line));
+		(shell, args, command)
+	}
+}
+
 /// Where [`Script::move_block`] puts a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Move {
@@ -912,19 +951,17 @@ impl Script {
 	/// Starts a block as `launch` says (in `cwd` unless it names one), in
 	/// its tab's sandbox when the tab has `limits`, and returns it as the
 	/// structure keeps it.
-	fn start(&mut self, launch: &Launch, cwd: String, limits: Option<TabLimits>) -> SavedPane {
+	fn start(
+		&mut self,
+		launch: &Launch,
+		words: &[String],
+		cwd: String,
+		limits: Option<TabLimits>,
+	) -> SavedPane {
 		let id = self.id();
 		let cwd = launch.cwd.clone().unwrap_or(cwd);
-		// The shell a window starts a local block in (the daemon is this
-		// host's), its prompt as the user's settings say; a command goes
-		// through it as that shell takes one (cmd's `/c`, wsl.exe's `--`).
 		let settings = crate::settings::Settings::load();
-		let program = settings.shell_program();
-		let args = launch
-			.command
-			.iter()
-			.flat_map(|c| crate::profile::command_args(&program, c))
-			.collect();
+		let (program, args, command) = launch.resolve(settings.shell_program(), words);
 		self.client.start(Spawn {
 			pane: id,
 			cwd: cwd.clone(),
@@ -942,7 +979,7 @@ impl Script {
 		SavedPane {
 			id,
 			cwd: PathBuf::from(cwd),
-			command: launch.command.clone(),
+			command,
 			browser: None,
 			profile: None,
 			private: false,
@@ -960,6 +997,7 @@ impl Script {
 			profiler: None,
 			disasm: None,
 			explorer: None,
+			github: None,
 			carly: false,
 			chooser: false,
 			workplane: None,
@@ -1117,6 +1155,15 @@ impl Script {
 	/// # Errors
 	/// When the name is blank or taken, or the program cannot start.
 	pub fn new_session(&mut self, name: &str, launch: &Launch) -> io::Result<Created> {
+		self.new_session_with_args(name, launch, &[])
+	}
+
+	pub(super) fn new_session_with_args(
+		&mut self,
+		name: &str,
+		launch: &Launch,
+		words: &[String],
+	) -> io::Result<Created> {
 		let name = name.trim();
 		if name.is_empty() {
 			return Err(invalid("a session needs a name"));
@@ -1126,7 +1173,7 @@ impl Script {
 		}
 		let session = self.id();
 		let tab = self.id();
-		let pane = self.start(launch, String::from("~"), None);
+		let pane = self.start(launch, words, String::from("~"), None);
 		let block = pane.id;
 		let key = crate::session::webdata::space_key();
 		self.commit(&[block], |s| {
@@ -1186,6 +1233,15 @@ impl Script {
 	/// # Errors
 	/// When there is no such session or the program cannot start.
 	pub fn new_tab(&mut self, session: u64, launch: &Launch) -> io::Result<Created> {
+		self.new_tab_with_args(session, launch, &[])
+	}
+
+	pub(super) fn new_tab_with_args(
+		&mut self,
+		session: u64,
+		launch: &Launch,
+		words: &[String],
+	) -> io::Result<Created> {
 		if self.structure.spaces.iter().all(|s| s.id != session) {
 			return Err(invalid("no such session"));
 		}
@@ -1194,7 +1250,7 @@ impl Script {
 			.shown_tab_of(session)
 			.map_or_else(|| String::from("~"), |at| self.cwd_of(self.structure.tabs[at].focus));
 		let tab = self.id();
-		let pane = self.start(launch, cwd, None);
+		let pane = self.start(launch, words, cwd, None);
 		let block = pane.id;
 		self.commit(&[block], |s| {
 			// Another client may have ended the session meanwhile.
@@ -1215,6 +1271,16 @@ impl Script {
 	/// When `pane` is in no tab, floats or has its tab to itself, or the
 	/// program cannot start.
 	pub fn split(&mut self, pane: u64, axis: Axis, launch: &Launch) -> io::Result<Created> {
+		self.split_with_args(pane, axis, launch, &[])
+	}
+
+	pub(super) fn split_with_args(
+		&mut self,
+		pane: u64,
+		axis: Axis,
+		launch: &Launch,
+		words: &[String],
+	) -> io::Result<Created> {
 		let at = self
 			.structure
 			.tab_of(pane)
@@ -1234,7 +1300,7 @@ impl Script {
 			));
 		}
 		let cwd = self.cwd_of(pane);
-		let new = self.start(launch, cwd, limits);
+		let new = self.start(launch, words, cwd, limits);
 		let block = new.id;
 		let split = self.id();
 		self.commit(&[block], |s| {
@@ -1702,6 +1768,7 @@ impl Script {
 				notebook: None,
 				disasm: None,
 				explorer: None,
+				github: None,
 				board: None,
 				canvas: None,
 				screen: None,
@@ -1813,6 +1880,7 @@ impl Script {
 			profiler: None,
 			disasm: None,
 			explorer: None,
+			github: None,
 			carly: false,
 			chooser: false,
 			workplane: None,
@@ -1874,6 +1942,7 @@ impl Script {
 			profiler: None,
 			disasm: None,
 			explorer: None,
+			github: None,
 			carly: false,
 			chooser: false,
 			workplane: None,
@@ -1935,6 +2004,7 @@ impl Script {
 			profiler: Some(block),
 			disasm: None,
 			explorer: None,
+			github: None,
 			carly: false,
 			chooser: false,
 			workplane: None,
@@ -3193,6 +3263,7 @@ mod tests {
 			profiler: None,
 			disasm: None,
 			explorer: None,
+			github: None,
 			carly: false,
 			chooser: false,
 			workplane: None,

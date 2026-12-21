@@ -304,13 +304,10 @@
 		display: none;
 	}
 
-	/* ---------- the code key row over the keyboard */
+	/* Keep the keys in flow: the cell viewport ends above both the keys
+	   and any completions the kernel sends while typing. */
 	.nb-keys {
-		position: absolute;
-		z-index: 6;
-		left: 0;
-		right: 0;
-		bottom: 0;
+		flex: none;
 		display: flex;
 		flex-direction: column;
 		background: var(--bg-5);

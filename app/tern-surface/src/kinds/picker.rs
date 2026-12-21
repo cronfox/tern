@@ -846,6 +846,15 @@ pub fn is_modal(m: &Mounted) -> bool {
 	m.get::<PickerState>().is_none_or(|ps| !ps.modeless)
 }
 
+/// Whether the program takes text for the picker's search, even before
+/// the first character. A confirmation or a pushed role page takes over.
+pub fn searching(ui: &Document, m: &Mounted) -> bool {
+	m.get::<PickerState>()
+		.is_some_and(|ps| ps.query.is_some() && !ps.confirm)
+		&& !ui.has_class(m.el, "sq-none")
+		&& !ui.has_class(m.el, "ph-page")
+}
+
 /// The program's query in picker `m`, when it has a non-empty one: what
 /// select all (⌘A, Ctrl+A) takes ([`select_all`]).
 pub fn query(m: &Mounted) -> Option<&str> {
@@ -2167,6 +2176,7 @@ fn build(cx: &mut Cx<'_>, node: &Node, root: NodeId) -> Dom {
 	let scopebtn = el(ui, head, Tag::Button, "pk-scopebtn");
 	ui.set_attr(scopebtn, "data-pk", "menu");
 	let search = el(ui, head, Tag::Div, "pk-search");
+	ui.set_attr(search, "role", "searchbox");
 	let count = el(ui, head, Tag::Span, "pk-count");
 	let hacts = el(ui, head, Tag::Span, "pk-hacts sf-hidden");
 	let esc = el(ui, head, Tag::Button, "pk-esc");
@@ -2181,6 +2191,10 @@ fn build(cx: &mut Cx<'_>, node: &Node, root: NodeId) -> Dom {
 	let center = el(ui, body, Tag::Div, "pk-center");
 	let main = el(ui, center, Tag::Div, "pk-main");
 	let tabs = el(ui, main, Tag::Div, "pk-tabs sf-hidden");
+	// Filtering the same search must not dismiss a touch keyboard.
+	for controls in [scopes, tabs] {
+		ui.set_attr(controls, "data-preserve-focus", true);
+	}
 	let colhead = el(ui, main, Tag::Div, "pk-colhead sf-hidden");
 	ui.set_attr(colhead, "aria-hidden", "true");
 	let list = el(ui, main, Tag::Div, "pk-list");

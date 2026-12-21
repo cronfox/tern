@@ -20,7 +20,7 @@ use flume::Receiver;
 use serde::Serialize;
 use serde_json::Value;
 use stencil_acp::{
-	Client, acp,
+	Client, RpcError, acp,
 	ext::{self, legacy},
 	launch, traffic,
 };
@@ -295,8 +295,14 @@ struct SignIn {
 	auth:       Vec<auth::Entry>,
 	/// A request refused for want of a sign-in.
 	retry:      Option<Request>,
-	/// A prompt refused for want of a sign-in.
+	/// The turn's own prompt refused for want of a sign-in.
 	resend:     Option<String>,
+	/// A steer was refused for want of a sign-in: queued prompts wait until
+	/// signed in, or until a prompt sent later goes through.
+	owed:       bool,
+	/// That refusal, which the sign-in sheet opens with once the turn
+	/// settles.
+	offer:      Option<RpcError>,
 	/// The user dismissed the sign-in sheet.
 	signed_out: bool,
 	/// A terminal sign-in to run with the pane.
@@ -317,6 +323,8 @@ struct SessionState {
 	/// The folder and directories the chat moves to once the session being
 	/// loaded opens.
 	moving:   Option<(acp::SessionId, Place)>,
+	/// The chat a `session/load` set aside, back should the load fail.
+	kept:     Option<Transcript>,
 	/// Which sessions the sessions picker lists.
 	scope:    overlay::Scope,
 	/// Tern's session index, for an agent that loads sessions but can't list
@@ -346,8 +354,6 @@ struct Prompts {
 	/// The `_session/steering` sent into the running turn, not answered yet.
 	/// One at a time: while it is out everything else queues behind it.
 	steering: Option<Steer>,
-	/// The last prompt sent.
-	sent:     Option<String>,
 }
 
 /// The program status (OSC 7501): what was last reported and what it
@@ -478,6 +484,7 @@ impl App {
 				observer: None,
 				opening:  None,
 				moving:   None,
+				kept:     None,
 				scope:    overlay::Scope::Here,
 				index:    None,
 				modes:    None,

@@ -2711,6 +2711,20 @@ struct Frame<'a, 'g> {
 	encoding: Encoding,
 }
 
+/// Opaque background color behind transparent backdrop-root pixels:
+/// `ground` composited over `clear`, unpremultiplied when translucent (a glass
+/// window over an unknown desktop) so a light translucent page is not pulled
+/// toward black.
+fn sense_under(ground: Rgba, clear: Rgba) -> [f32; 3] {
+	let [r, g, b, a] = ground.clamp().premultiply().0;
+	let [cr, cg, cb, ca] = clear.clamp().premultiply().0;
+	let out =
+		PremulRgba([r + cr * (1.0 - a), g + cg * (1.0 - a), b + cb * (1.0 - a), a + ca * (1.0 - a)])
+			.unpremultiply()
+			.clamp();
+	[out.0[0], out.0[1], out.0[2]]
+}
+
 /// Starts a frame and plans `frame.scene` into `canvas`: the serial prepass
 /// on this thread ([`Shared::begin_frame`], then glyph and path placement),
 /// the fragment canvases by dependency level (hashed, planned, uploaded and
@@ -2729,14 +2743,12 @@ fn plan_into(
 	frame: Frame<'_, '_>,
 ) -> (Rendered, FragViews) {
 	let Frame { scene, glyphs, px, scale, clear, stamp, window, compose, encoding } = frame;
-	let [r, g, b, a] = Rgba::from(scene.ground()).premultiply().0;
-	let [cr, cg, cb, _] = clear.clamp().premultiply().0;
 	let realized = fragments.realize_drawings(scene);
 	let scene = realized.as_deref().unwrap_or(scene);
 	let shared = shared_mut(sh);
 	shared.begin_frame();
 	shared.path_store.begin_frame(&gpu.device);
-	shared.sense_under = [r + cr * (1.0 - a), g + cg * (1.0 - a), b + cb * (1.0 - a)];
+	shared.sense_under = sense_under(Rgba::from(scene.ground()), clear);
 	shared.window_senses = window;
 	// Kinds another renderer registered since this one's last frame.
 	shared.pipes.sync_custom(&gpu.device);
@@ -5602,5 +5614,61 @@ mod tests {
 		assert!(third.pieces.is_some());
 		assert_eq!(third.present_damage, None);
 		renderer.submit_and_end(&gpu, &mut { third });
+	}
+
+	#[test]
+	fn sense_under_unpremultiplies_translucent_windows_without_pulling_to_black() {
+		let approx = |got: [f32; 3], want: [f32; 3], label: &str| {
+			for (g, w) in got.into_iter().zip(want) {
+				assert!((g - w).abs() < 1e-4, "{label}: got {got:?}, want {want:?}");
+			}
+		};
+
+		// Opaque clear + transparent ground.
+		approx(sense_under(Rgba::TRANSPARENT, Rgba::WHITE), [1.0, 1.0, 1.0], "opaque white clear");
+		approx(sense_under(Rgba::TRANSPARENT, Rgba::BLACK), [0.0, 0.0, 0.0], "opaque black clear");
+
+		// Opaque ground + transparent clear (e.g. Linux opaque rounded window).
+		let paper = Rgba::new(0.95, 0.95, 0.94, 1.0);
+		approx(sense_under(paper, Rgba::TRANSPARENT), [0.95, 0.95, 0.94], "opaque paper ground");
+
+		// Translucent light glass clear + transparent ground preserves the light
+		// page hue.
+		approx(
+			sense_under(Rgba::TRANSPARENT, Rgba::new(0.945, 0.949, 0.949, 0.62)),
+			[0.945, 0.949, 0.949],
+			"translucent light glass clear 62%",
+		);
+		approx(
+			sense_under(Rgba::TRANSPARENT, Rgba::new(0.92, 0.94, 0.96, 0.05)),
+			[0.92, 0.94, 0.96],
+			"translucent light glass clear 5%",
+		);
+
+		// Translucent light glass ground + transparent clear (e.g. Linux glass
+		// rounded window).
+		approx(
+			sense_under(Rgba::new(0.945, 0.949, 0.949, 0.62), Rgba::TRANSPARENT),
+			[0.945, 0.949, 0.949],
+			"translucent light glass ground",
+		);
+
+		// Translucent dark glass clear + transparent ground remains dark.
+		approx(
+			sense_under(Rgba::TRANSPARENT, Rgba::new(0.047, 0.047, 0.055, 0.38)),
+			[0.047, 0.047, 0.055],
+			"translucent dark glass clear",
+		);
+
+		// Translucent ground over opaque clear keeps exact source-over
+		// composition.
+		approx(
+			sense_under(Rgba::new(1.0, 0.0, 0.0, 0.25), Rgba::new(0.0, 0.0, 1.0, 1.0)),
+			[0.25, 0.0, 0.75],
+			"translucent ground over opaque clear",
+		);
+
+		// Fully transparent clear and ground fall back to black without NaN.
+		assert_eq!(sense_under(Rgba::TRANSPARENT, Rgba::TRANSPARENT), [0.0, 0.0, 0.0]);
 	}
 }

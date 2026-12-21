@@ -13,71 +13,126 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
-### Added
+## 1.0.1
 
-- **Session films**: turn a local `tern record` session into a video with `tern film DIR`, or direct a Lua film with camera moves, lifted controls and music. Preview and export from the DevTools Recorder, or render stills and contact sheets from the command line. Recordings can include private terminal output and typed text; review the result before sharing it
-- **Plugin charts**: bar charts can compare several series side by side or stacked, and bars, lines and areas can use a logarithmic value axis
-- **Program links in Markdown**: programs can claim their own link schemes, so clicking one of their Markdown links (such as omp extension links) acts in the program instead of showing dead text
-
-#### Windows
-
-- Command lenses (`git status`, `git log`, `ls` and plugin lenses) now show native views in Windows terminals
+### Breaking Changes
 
 #### Plugins
 
-- Go SDK: wrap a long transcript in `tern.Memo` so typing in an editor below it stays responsive instead of rebuilding every message
+- The SDK moved to `sdk/` in stencil-hq/tern (stencil-hq/tern-sdk is archived): install examples from `github.com/stencil-hq/tern/sdk/plugins/examples/…` and import Go from `github.com/stencil-hq/tern/sdk/go/tern`
 
-### Changed
+### Added
 
-- With Settings › General › New tabs start in set to Current directory, a new tab in an emptied session opens in its last terminal's folder
-
-### Fixed
-
-- Scrolling or animating a view with finely detailed vector graphics could make Tern stutter
-- Chats and terminals could stop showing new output until Tern restarted when other programs were running outside the window's tabs
-- Opening a file from the file manager could open an extra Tern window with a shell on Linux, or a second tab when the file was already open
-- Pressing F13–F20 did nothing in programs running in the terminal
-- Menus, tooltips and buttons in the disassembler, file browser and other views could show Mac shortcuts on Windows and Linux
-- The first column of a Markdown table could show through a dialog or sheet over the conversation
-- Plugin annotation badges on the same line covered each other, leaving only the top one readable and clickable
-- `tern web serve` could stop accepting new browser connections while other clients sent their requests very slowly
-- Stepping to the previous find match with a regular expression could freeze Tern in large files
-- Editing files with very long lines, like minified code, could lag while a language server was running
-- Split animations (equalizing panes, moving focus, plugin resizes) could stutter when a widened pane had a long scrollback
-- Sending large files to a remote `kitten transfer` used far more CPU than needed
-- The Git graph could miss uncommitted changes in linked worktrees, keep showing them after they were undone, or skip them past 16 worktrees
+- **GitHub blocks**: github.com links and the palette open pull requests, issues and Actions runs in Tern to review, merge, comment or re-run; ⌥-click opens the browser (needs `gh`)
+- **Session films**: turn a `tern record` session into a video with `tern film DIR` or a Lua script, and preview or export it in the DevTools Recorder; recordings can show private terminal output
+- Markdown links with a program's own scheme, such as omp extension links, now open in that program instead of doing nothing
+- `tern remote serve --no-stun --no-portmap` keeps a host from contacting public STUN servers or asking the router to forward a port
 
 #### omp & agent chats
 
-- Typing into a sleeping omp chat could open the text in the draft editor once it woke instead of putting it back in the chat's composer
-- New Codex, Claude Code and other agent chats showed omp's logo instead of the agent's on the Reader welcome screen
-- With Settings › Appearance › Agents tray off, agent cards and their status dots could keep showing and holding the keyboard while another device kept the tray on
-- In Work Tape, the + zoom button moved out from under the pointer after the first click, so clicking again missed it
-- Pasted images in agent chats showed only a count instead of thumbnails after you sent a message or steered a running turn
-- In Antigravity chats, sending a message while it worked stopped the turn, its subagents and background tasks instead of steering it
+- Right-click a running agent card to stop it (hold to kill) or switch its model; Ctrl/⌘- or Shift-click to act on several running or queued agents at once
+- Drag a crop handle in the image annotator past the picture to add white space around it
 
-#### macOS
+#### Tabs
 
-- Tern could crash a few seconds after every launch on some Macs running macOS 15 while caching compiled shaders
-- Picking an accent from the menu that appears when you hold a key (é, ñ, ü) typed the base letter too, as in eé
+- Double-click a tab in the tab bar, Rail or vertical tab list to rename it
 
 #### Windows
 
-- The mouse wheel could stop scrolling an omp conversation unless you held Shift
-- Terminal panes could fail to start because of some environment variables, or when a command like `npm` or `python3.12` resolved to the wrong file on `PATH`
-- Moving the caret or switching clauses while composing with an IME could leave the inline composition's highlight or caret stuck
-- Small text in the terminal and interface could look blurry, especially at fractional display scales
-
-#### iOS & Android
-
-- Tern could crash seconds after opening on Android phones with an ARM Mali GPU, such as the Pixel 8 Pro
-- In omp chats, tapping the text in the **Select text** box closed it, and closing it from outside could take two taps
+- Command lenses for `git status`, `git log`, `ls` and plugins now work in terminals
 
 #### Plugins
 
-- With kitty key event reporting on, apps using the Rust, Python or TypeScript SDK could treat releasing a key as a second press
-- Go SDK: programs slowed down while receiving very large pastes
+- Plugins can ship SVG icons in `plugin.toml` to replace the puzzle piece in the palette, block chooser, widget bar and status card
+- Bar charts can group or stack several series, and bar, line and area charts can use a logarithmic axis
+- Widget cards can show a draggable slider on a row, such as a player's volume
+- Settings › Keyboard lists plugin commands by name under their group, with an optional `description` from `tern.command`
+- Go SDK: wrap long transcripts in `tern.Memo` to keep typing in an editor below them responsive
+- Rust and TypeScript SDKs: editors take `highlight`, `nowrap`, `topline`, `followCursor`, `gutter` and `virt` for code views with line numbers, inlay hints and their own scrolling
 
+### Changed
+
+- Tern follows your system's light or dark appearance until you pick Light or Dark in Settings › Appearance
+- With Settings › General › New tabs start in set to Current directory, a new tab in an emptied session opens in its last terminal's folder
+- Quick terminal sessions never hibernate, even with Settings › Agents › Hibernate idle panes on
+
+#### Plugins
+
+- `tern plugin install github.com/OWNER/REPO/PATH` downloads only that folder, not the whole repository
+
+### Fixed
+
+- Tern could crash with OpenGL on Wayland, closing all its windows
+- Chats and terminals could stop showing new output until restart while other programs ran outside the window's tabs
+- Remote hosts could reconnect slowly after waking Tern, retry an address they no longer used, or stay on the relay instead of connecting directly
+- Hosts serving remote windows kept using more memory as panes closed over a long session
+- Scrolling or animating views with finely detailed vector graphics could stutter
+- Split animations could stutter when a widened pane had long scrollback
+- At display scales like 135%, a pane could blur and shift whenever a rolling number such as omp's turn timer changed
+- Stepping back through regex find matches could freeze Tern in large files
+- Editing files with very long lines, like minified code, could lag while a language server ran
+- Sending large files to a remote `kitten transfer` used far more CPU than needed
+- `tern web serve` could stop accepting browsers while a slow client was sending a request
+- Opening a file from the file manager could open an extra window with a shell on Linux, or a second tab for an already open file
+- Browser blocks garbled local HTML and text files that don't declare an encoding, such as `Â·` for `·`
+- The notification bell could keep counting a program's request after it stopped waiting for input
+- The Git graph could miss uncommitted changes in linked worktrees (always past 16) or keep showing undone ones
+- Find References and Go to Definition didn't tell apart same-named files in different folders, such as `lib.rs`
+- F13–F20 did nothing in terminal programs
+- Nushell 0.116 and later warned about duplicate keybinding names every time it started
+- Labels cut short with … could clip the bottoms of letters such as g, p and q
+- The first column of a Markdown table could show through a dialog or sheet over the conversation
+- Command toolbars on terminal blocks could turn dark in light glass windows
+- A lens's Raw view could wrap the last column of full-width output, such as `bat` frames
+
+#### omp & agent chats
+
+- Typing into a sleeping omp chat could land in the draft editor once it woke instead of the composer
+- Streaming replies and thoughts could vanish while a picker such as `/switch` was open
+- Choosing a folder from the composer bar didn't move agent chats or sleeping chats to it
+- Sending a message to a working Antigravity chat stopped the turn, its subagents and background tasks instead of steering it
+- Pasted images showed as a count instead of thumbnails after you sent or steered
+- With Settings › Appearance › Agents tray off, agent cards could still show and take the keyboard while another device had the tray on
+- New Codex, Claude Code and other agent chats showed omp's logo on the Reader welcome screen
+- Work Tape's + zoom button moved out from under the pointer after the first click
+- Dragging the image annotator's crop box jumped around and slid the picture out from under your drawing
+
+#### macOS
+
+- Tern could crash seconds after launch on some Macs running macOS 15
+- Tern could freeze the screen on Macs with older AMD graphics using OpenCore Legacy Patcher
+- Picking an accent from the press-and-hold menu (é, ñ, ü) also typed the base letter, as in eé
+- Control shortcuts such as Ctrl+A did nothing in the terminal while a Korean syllable was still being composed
+
+#### Windows
+
+- Terminal panes could fail to start over some environment variables, or when commands like `npm` or `python3.12` resolved to the wrong file on `PATH`
+- With `cmd.exe` as the shell, `tern new` and `tern split` could split arguments at spaces or run text after `&` as a command
+- The mouse wheel could stop scrolling an omp chat unless you held Shift
+- Moving the caret or switching clauses during IME composition could leave its highlight or caret stuck
+- Small text could look blurry, especially at fractional display scales
+
+#### iOS & Android
+
+- Tern could crash seconds after opening on Android phones with ARM Mali graphics, such as the Pixel 8 Pro
+- On foldable phones, unfolding after launching on the cover screen could switch to desktop layout instead of phone mode
+- The keyboard could close when opening `/resume`, `/switch` or other searchable pickers, changing search scope, stepping through matches or toggling Amend
+- Tapping a search icon, field padding, Find or a form field could miss the input or type into the terminal, and one-time codes didn't bring up the keyboard
+- The keyboard could cover the active field in a sheet or the notebook cell you were editing
+- In omp chats, tapping text in **Select text** closed it, and closing it from outside could take two taps
+- On phones, tapping near the top of a pane could open its menu, and a parked pane could cover the editor's shortcut keys
+
+#### Plugins
+
+- Settings › Keyboard marked plugin shortcuts as edited, and Reset didn't restore a plugin's keys
+- Annotation badges on the same line covered each other, leaving only the top one readable and clickable
+- Large pickers in plugin blocks could show placeholder rows that never loaded
+- Settings › Plugins labeled plugins on remote hosts as “At client”
+- With kitty key event reporting on, Rust, Python and TypeScript SDK apps could treat a key release as a second press
+- Go SDK: programs slowed down receiving very large pastes
+- TypeScript SDK: after a `session.blobs()` query failed to send, the next one could hang or return the wrong blob IDs
+- Stylesheets using `:has()` before a `~` sibling selector could make Tern lag on every change inside the matched element
+- Canvas plugins couldn't apply drag reorders or drops because the action didn't say which item moved
 
 ## 1.0.0
 

@@ -211,6 +211,23 @@
 	color: var(--t1);
 }
 
+/* A reference's dim parent path starts at the segment that tells same-named
+   files apart; a middle cut keeps that start and the end in a narrow popup. */
+.lsp-list-title.file {
+	flex: 0 1 auto;
+}
+
+.lsp-list-dir {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	-stencil-ellipsis-at: middle;
+	font: 400 11.5px/1.3 var(--sans);
+	color: var(--t3);
+}
+
 	.lsp-list-meta {
 		flex: none;
 		font: 400 11px/1.3 var(--mono);

@@ -232,6 +232,30 @@ pub enum Command {
 	/// ([`super::explorer`]).
 	#[key(text = "New files block", icon = Icon::Folder)]
 	NewFilesBlock,
+	/// List the pull requests of the focused pane's GitHub repository in a
+	/// GitHub block ([`super::github`]).
+	#[key(
+		label = "core.commands.list_pull_requests",
+		icon = Icon::PullRequest,
+		keywords = "core.command_keywords.list_pull_requests",
+	)]
+	ListPullRequests,
+	/// List the issues of the focused pane's GitHub repository in a GitHub
+	/// block.
+	#[key(
+		label = "core.commands.list_issues",
+		icon = Icon::Issue,
+		keywords = "core.command_keywords.list_issues",
+	)]
+	ListIssues,
+	/// List the GitHub Actions runs of the focused pane's GitHub repository
+	/// in a GitHub block.
+	#[key(
+		label = "core.commands.list_actions_runs",
+		icon = Icon::Workflow,
+		keywords = "core.command_keywords.list_actions_runs",
+	)]
+	ListActionsRuns,
 	/// Review the focused pane's checkout's changes over the tab, or close
 	/// the review showing (the Branch widget's click,
 	/// [`super::git::review`]).
@@ -1854,6 +1878,11 @@ impl Command {
 					|| !crate::session::hosts::on_this_machine(app.session.current_host())
 			},
 			Self::NewFilesBlock => true,
+			// Windows that ask GitHub (not headless sessions, phones or
+			// browser tabs).
+			Self::ListPullRequests | Self::ListIssues | Self::ListActionsRuns => {
+				super::github::available(app)
+			},
 			// As a git block, over a desktop window (the phone has no glimpses).
 			Self::ReviewChanges => Self::NewGitBlock.available(app) && !super::phone::on(app),
 			// Databases open on any host: new and opened ones ask for a path
@@ -2151,6 +2180,18 @@ impl Command {
 			},
 			Self::NewFilesBlock => {
 				super::explorer::open(app);
+				return;
+			},
+			Self::ListPullRequests => {
+				super::github::list(app, crate::github::Page::Pulls);
+				return;
+			},
+			Self::ListIssues => {
+				super::github::list(app, crate::github::Page::Issues);
+				return;
+			},
+			Self::ListActionsRuns => {
+				super::github::list(app, crate::github::Page::Runs);
 				return;
 			},
 			Self::ReviewChanges => {

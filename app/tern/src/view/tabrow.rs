@@ -69,27 +69,27 @@ pub(super) fn keys(doc: &Document, root: NodeId) -> String {
 }
 
 enum Action {
-	Click(u64, Modifiers),
+	Click(u64, Modifiers, u32),
 	Activate(u64),
 	Close(u64),
 }
 
 pub(super) fn listen(doc: &mut Document, owner: NodeId) {
 	doc.on_action::<Action>(owner, |doc, action| {
-		match action {
-			&Action::Click(tab, mods) => super::defer(doc, move |app| {
+		match *action {
+			Action::Click(tab, mods, clicks) => super::defer(doc, move |app| {
 				if let Some(index) = app.session.tab_index(tab) {
-					tabbar::click(app, index, mods);
+					tabbar::click(app, index, mods, clicks);
 				}
 			}),
-			&Action::Activate(tab) => super::defer(doc, move |app| {
+			Action::Activate(tab) => super::defer(doc, move |app| {
 				if let Some(index) = app.session.tab_index(tab) {
 					app.session.select_tab(index);
 					app.render();
 					super::stage::focus_grid(app);
 				}
 			}),
-			&Action::Close(tab) => super::defer(doc, move |app| tabbar::close_tab(app, tab)),
+			Action::Close(tab) => super::defer(doc, move |app| tabbar::close_tab(app, tab)),
 		}
 		true
 	});
@@ -145,7 +145,7 @@ pub(super) fn mount(doc: &mut Document, parent: NodeId, tab: u64, list: List) ->
 	});
 	doc.on_event(root, EventKind::Click, move |doc, ev| {
 		if list == List::Bar {
-			doc.emit(root, Action::Click(tab, ev.mods));
+			doc.emit(root, Action::Click(tab, ev.mods, ev.clicks));
 		} else if doc.direct(ev.pointer) {
 			press(doc, ev, tab, list);
 		}

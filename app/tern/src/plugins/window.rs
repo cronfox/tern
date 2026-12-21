@@ -237,6 +237,9 @@ struct WindowPlugin {
 	handlers: Rc<RefCell<Handlers>>,
 	/// Its `[ui.<name>]` entries, which `tern.ui.mount` mounts by name.
 	ui:       Vec<Rc<tern_plugins::catalog::UiBundle>>,
+	/// Its package's own icons, which its commands and widgets name.
+	/// Held for its drop, which lets them go.
+	_icons:   tern_surface::icons::PackageIcons,
 }
 
 /// What a plugin's window entry registered.
@@ -292,17 +295,19 @@ struct Handlers {
 /// A `tern.command` row.
 struct Def {
 	/// Its id within the plugin.
-	id:        String,
+	id:          String,
 	/// Its label.
-	title:     String,
+	title:       String,
+	/// The hint in Settings › Keyboard.
+	description: Option<String>,
 	/// Its icon's name.
-	icon:      String,
+	icon:        String,
 	/// Its palette group, or the plugin's localized name when omitted.
-	group:     Option<String>,
+	group:       Option<String>,
 	/// Whether it shows now.
-	available: Option<Function>,
+	available:   Option<Function>,
 	/// What it does.
-	run:       Function,
+	run:         Function,
 }
 
 /// A binding from `tern.bind` or a `tern.command` row's `keys`.
@@ -666,10 +671,16 @@ impl Def {
 	/// Its palette row, for plugin `plugin` and its display name `name`.
 	fn command(&self, plugin: &str, name: &str) -> Command {
 		Command {
-			action: format!("plugin.{plugin}.{}", self.id),
-			title:  self.title.clone(),
-			icon:   self.icon.clone(),
-			group:  self.group.as_deref().unwrap_or(name).to_owned(),
+			action:      format!("plugin.{plugin}.{}", self.id),
+			title:       self.title.clone(),
+			description: self.description.clone(),
+			icon:        self.icon.clone(),
+			group:       self
+				.group
+				.as_deref()
+				.filter(|g| !g.is_empty())
+				.unwrap_or(name)
+				.to_owned(),
 		}
 	}
 }
@@ -712,6 +723,13 @@ impl WindowPlugin {
 		let entries: Rc<[String]> = package.ui.iter().map(|b| b.name.clone()).collect();
 		mounts::install(&vm, &handlers, wake.clone(), entries).map_err(|e| e.to_string())?;
 		install(&vm, &handlers, wake).map_err(|e| e.to_string())?;
+		let mut icons = tern_surface::icons::PackageIcons::default();
+		icons.set(
+			package
+				.icons
+				.iter()
+				.map(|(name, svg)| (package.id(), name.as_str(), svg.as_str())),
+		);
 		vm.run(&package.path(entry))?;
 		Ok(Self {
 			pending: Default::default(),
@@ -720,6 +738,7 @@ impl WindowPlugin {
 			dir: package.dir.clone(),
 			handlers,
 			ui: package.ui.iter().cloned().map(Rc::new).collect(),
+			_icons: icons,
 		})
 	}
 }
@@ -740,7 +759,7 @@ fn install(
 	let id = plugin.clone();
 	tern.set(
 		"command",
-		lua.create_function(move |_, def: Table| {
+		lua.create_function(move |lua, def: Table| {
 			let cmd: String = def.get("id")?;
 			if !valid_name(&cmd) || cmd == "bind" {
 				return Err(mlua::Error::runtime(stencil_i18n::tr!(
@@ -750,12 +769,12 @@ fn install(
 			}
 			let icon = def
 				.get::<Option<String>>("icon")?
-				.and_then(|i| tern_surface::icons::named(&i))
-				.map_or("puzzle", |i| i.name())
-				.to_owned();
+				.and_then(|i| tern_plugins::vm::Vm::icon(lua, &i))
+				.unwrap_or_else(|| "puzzle".to_owned());
 			let keys = def.get::<Option<Vec<String>>>("keys")?.unwrap_or_default();
 			let row = Def {
 				title: def.get("title")?,
+				description: def.get("description")?,
 				icon,
 				group: def.get("group")?,
 				available: def.get("available")?,
@@ -870,9 +889,9 @@ fn install(
 	let h = Rc::clone(handlers);
 	chrome.set(
 		"widget",
-		lua.create_function(move |_, (id, spec): (String, Option<Table>)| {
+		lua.create_function(move |lua, (id, spec): (String, Option<Table>)| {
 			widget::check_id(&id)?;
-			let def = spec.map(|spec| widget::spec(&id, &spec)).transpose()?;
+			let def = spec.map(|spec| widget::spec(lua, &id, &spec)).transpose()?;
 			let mut h = h.borrow_mut();
 			match def {
 				None => h.widgets.retain(|w| w.id != id),
@@ -1920,6 +1939,7 @@ pub(super) fn widget_action(app: &mut Tern, plugin: &str, action: &widget::Widge
 					ev.set("widget", action.widget.as_str())?;
 					ev.set("row", action.row.as_str())?;
 					ev.set("act", action.act.as_str())?;
+					ev.set("value", action.value)?;
 					Ok(MultiValue::from_vec(vec![Value::Table(ev)]))
 				},
 				|value| Ok(truthy(&value)),

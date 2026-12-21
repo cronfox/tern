@@ -128,7 +128,7 @@ when its editor opens. The phone shell has none.
 Resting the pointer on a widget, or clicking it, shows its card above it; a
 plugin's widget's card lists its `title` line by line, or the rows of its
 view's `card`: labels, links, section headings, tabs, meters, bar charts
-with a tooltip per bar, and buttons whose clicks reach the plugin as
+with a tooltip per bar, and buttons and sliders that reach the plugin as
 `widget_action` ([Widget cards](../reference/api-window.md#widget-cards)).
 
 `tern.chrome.widget(id, spec)` offers widget `id`, which the bar names
@@ -164,7 +164,7 @@ nothing, and the editor offers to remove it). The spec:
 | --- | --- | --- |
 | `name` | yes | The widget's name in the editor's gallery. |
 | `description` | no | A line under the name in the gallery. |
-| `icon` | no | A Tern icon name drawn before the widget; an unknown name raises. |
+| `icon` | no | A Tern icon name, or one of the package's own ([`[icons]`](../reference/manifest.md#icons)), which wins, drawn before the widget; an unknown name raises. |
 | `styles` | no | The styles the user may pick, its default first: `text`, `bar`, `ring`, `graph`. Default `{ "text" }`; an unknown word raises. |
 | `render` | yes | `(pane: StatusPaneInfo?) -> WidgetView?`: what the widget shows for the focused pane (`nil` when none is), a [formatter](#formatters). |
 
@@ -173,7 +173,7 @@ nothing, and the editor offers to remove it). The spec:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `text` | yes | The widget's text (may be empty). |
-| `icon` | no | A Tern icon name in place of the declared one. |
+| `icon` | no | A Tern icon name in place of the declared one (Tern's names only). |
 | `tone` | no | Color, as a segment's `tone`. |
 | `title` | no | Its tooltip. |
 | `command` | no | An action name run on click, as a segment's `command`. |

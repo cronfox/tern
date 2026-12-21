@@ -462,9 +462,22 @@
 			&:active {
 				background-color: var(--fill-3);
 			}
-			/* the selection is its tint alone: the box's top edge is the context line's */
-			&[aria-selected='true'] {
+			/* the tray cursor remains full-bleed; explicit picks read as separate list plates */
+			&[aria-selected='true']:not(.grouped) {
 				background-color: var(--row-cur);
+			}
+			&.grouped {
+				isolation: isolate;
+				background-color: transparent;
+				&::after {
+					content: '';
+					position: absolute;
+					inset: 3px;
+					z-index: -1;
+					border-radius: var(--row-r);
+					background: var(--fill-4);
+					pointer-events: none;
+				}
 			}
 			&[aria-selected='true']::before,
 			&[aria-selected='true'] + .sf-tray-card::before {
@@ -473,7 +486,7 @@
 		}
 		/* the agent the user views (tray.rs `mark`): the viewing header's amber for its face and a
 		   hairline ring, an eye after its dot; selected too, the neutral plate mixes under the amber */
-		.sf-tray-card.viewed {
+		.sf-tray-card.viewed:not(.grouped) {
 			background-color: var(--warn-tint);
 			box-shadow: inset 0 0 0 1px var(--warn-border);
 			&:hover {
@@ -520,7 +533,7 @@
 			opacity: 1;
 		}
 		/* the keyboard's ring, only while the row has the keyboard */
-		.sf-tray-strip:focus .sf-tray-card[aria-selected='true'] {
+		.sf-tray-strip:focus .sf-tray-card[aria-selected='true']:not(.grouped) {
 			box-shadow: inset 0 0 0 1px var(--accent-ring);
 			&.viewed {
 				box-shadow:
@@ -1239,11 +1252,11 @@
 				display: none;
 			}
 		}
-		.sf-tray-card.viewed {
+		.sf-tray-card.viewed:not(.grouped) {
 			background-color: var(--warn-tint);
 			box-shadow: inset 0 0 0 1px var(--warn-border);
 		}
-		.sf-tray-strip:focus .sf-tray-card[aria-selected='true'] {
+		.sf-tray-strip:focus .sf-tray-card[aria-selected='true']:not(.grouped) {
 			background-color: var(--row-cur);
 			&.viewed {
 				background-image: linear-gradient(var(--warn-tint), var(--warn-tint));

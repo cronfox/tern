@@ -40,8 +40,8 @@ fetch every run:
     serial legs), `cargo check --workspace`, the tern-sdk tests and ci.yml's
     Linux gate (`just clippy`, `just test`'s test build).
 
-The repository is private, so nothing is cloned in the build: the script packs
-the pinned commit's objects from the local clone (`git pack-objects`) and
+The build needs no GitHub credentials: the script packs the pinned commit's
+objects from the local clone (`git pack-objects`) and
 uploads them; the sandbox rebuilds the very commit as a shallow clone, so a
 job's fetch only transfers what is newer.
 

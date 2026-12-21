@@ -6,6 +6,9 @@
 //! Roles match omp's so
 //! Tern's composer styles apply.
 
+use std::path::PathBuf;
+
+use serde_json::Value;
 use stencil_acp::ext::{AuthKind, AuthStatus, LimitStatus, RateLimit};
 use tern_sdk::{
 	Node,
@@ -80,6 +83,9 @@ pub enum Action {
 	Focus(String),
 	/// Return to the parent's draft.
 	Back,
+	/// Move the chat to this folder, picked from Tern's folder chip
+	/// (`session.move`).
+	Move(PathBuf),
 }
 
 /// The working row's state.
@@ -417,7 +423,11 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 		.role("omp.editor")
 		.prop("composerPart", "composer")
 		.prop("markdown", true)
-		.prop("foldUnfocused", true);
+		.prop("foldUnfocused", true)
+		.on_action_with("session.move", |a| {
+			let dir = a.value.as_ref().and_then(Value::as_str).unwrap_or_default();
+			msg(Action::Move(PathBuf::from(dir)))
+		});
 	if cx.folded {
 		col = col.prop("folded", true);
 	}

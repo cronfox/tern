@@ -734,6 +734,14 @@ struct PaneView {
 }
 
 impl PaneView {
+	/// The live surface owns key dispatch and, while a sheet covers it,
+	/// the touch area at the top of the pane.
+	fn bind_grid(&self, ui: &mut Document, grid: &Grid, term: Option<&Terminal>) {
+		let live = term.and_then(|term| self.surfaces.live(term));
+		ui.toggle_class(self.root, "tn-surface-modal", live.is_some_and(tern_surface::View::covered));
+		tern_surface::View::bind_grid(ui, grid.root(), live);
+	}
+
 	fn sync_grid(
 		&mut self,
 		ui: &mut Document,
@@ -752,11 +760,7 @@ impl PaneView {
 			super::surface::sync(ui, grid, &mut self.surfaces, term, me, cx);
 		}
 		self.surfaces.sync_notes(ui, &pane.notes);
-		tern_surface::View::bind_grid(
-			ui,
-			grid.root(),
-			pane.term.as_ref().and_then(|term| self.surfaces.live(term)),
-		);
+		self.bind_grid(ui, grid, pane.term.as_ref());
 		super::tmux::sync(
 			ui,
 			&mut self.tmux,
@@ -4982,7 +4986,7 @@ pub fn tick(app: &mut Tern) -> bool {
 				}
 				if active && let Some(term) = pane.term.as_mut() {
 					more |= super::surface::tick(doc, grid, &mut view.surfaces, term, &me, &shown);
-					tern_surface::View::bind_grid(doc, grid.root(), view.surfaces.live(term));
+					view.bind_grid(doc, grid, Some(term));
 				}
 			}
 		});

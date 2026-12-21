@@ -170,7 +170,7 @@ no configuration directory.
 ```sh
 tern plugin install ./my-plugin
 tern plugin install github.com/me/tern-k8s
-tern plugin install github.com/stencil-hq/tern-sdk/plugins/examples/jsonx
+tern plugin install github.com/stencil-hq/tern/sdk/plugins/examples/jsonx
 tern plugin install https://example.com/me/tern-k8s.git --force
 ```
 
@@ -184,7 +184,10 @@ installs with a warning: a plugin runs with your access, and anyone on the
 network can alter what plain HTTP fetches.
 Git sources are cloned with `git clone --depth 1 --quiet` into a temporary
 directory, with `GIT_TERMINAL_PROMPT=0` so a private repository fails instead
-of asking for a password. Anything else is a local directory, relative to
+of asking for a password. With a `PATH`, the clone adds `--filter=blob:none
+--sparse` and `git sparse-checkout set PATH` checks out only that directory
+(and the files at the repository's root), so a plugin in a large repository
+downloads little more than itself. Anything else is a local directory, relative to
 the current directory; a leading `~` or `~/` is the home directory (so a
 quoted `~/src/plugin`, or one typed in Preferences, works). The package must
 be at the root of the source, or of `PATH`.
@@ -226,6 +229,7 @@ on standard error, and `--json` adds that text as `"warning"`.
 | `DIR is not a plugin: styles are larger than 256 KiB` | The style sheets together are too large |
 | `installing from git needs git` | `git` is not on `PATH` |
 | `git clone URL failed: <git's stderr>` | The clone failed |
+| `git sparse-checkout set PATH in URL failed: <git's stderr>` | Git refused `PATH`: a file, a symbolic link, a pattern, or a path out of the repository |
 | `no directory PATH in URL` | The clone has no `PATH` |
 | `PATH is not a directory in URL` | `PATH` is a file, or leads out of the clone (through `..` or a symbolic link) |
 

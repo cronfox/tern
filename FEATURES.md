@@ -260,7 +260,7 @@ Book: [`docs/src/concepts/`](docs/src/concepts/architecture.md), [`docs/src/guid
 | --- | --- | --- |
 | Rust | crate `tern-sdk` | [`sdk/rust`](sdk/rust) |
 | Python | `tern-sdk` on PyPI | [`sdk/python`](sdk/python) |
-| Go | `github.com/stencil-hq/tern-sdk/go/tern` | [`sdk/go/tern`](sdk/go/tern) |
+| Go | `github.com/stencil-hq/tern/sdk/go/tern` | [`sdk/go/tern`](sdk/go/tern) |
 | TypeScript | `@stencil-hq/tern`, with TSX | [`sdk/typescript`](sdk/typescript) |
 
 ### The `tern` command line

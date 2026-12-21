@@ -17,6 +17,7 @@ mod draft;
 mod files_width;
 mod mission_blocks;
 mod monochrome;
+mod notebook_touch;
 mod pane_resize;
 mod park_dodge;
 mod pdf_view;

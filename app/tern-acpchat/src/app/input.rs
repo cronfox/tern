@@ -242,7 +242,7 @@ impl App {
 				let opening = |p: &Pending| {
 					matches!(
 						p,
-						Pending::New(_) | Pending::Load(_) | Pending::Resume(_) | Pending::Authenticate
+						Pending::New(..) | Pending::Load(_) | Pending::Resume(_) | Pending::Authenticate
 					)
 				};
 				if self.prompts.turn.is_none() && !draft && self.requests.in_flight(opening) {
@@ -408,6 +408,7 @@ impl App {
 				}
 			},
 			dock::Action::Back => self.screen.child = None,
+			dock::Action::Move(cwd) => self.move_session(ui, cwd),
 			_ if self.screen.child.is_some() => {},
 			dock::Action::Edit(edit) => self.draft.composer.edit(&edit),
 			dock::Action::Undo => self.draft.composer.undo(),

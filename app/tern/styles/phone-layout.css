@@ -60,11 +60,9 @@
 	.tn-head .tn-git {
 		display: none;
 	}
-	/* a touch screen has no keys to hint at; the parked panes' pile would
-	   sit on a chat's composer (the drawer lists them) */
+	/* a touch screen has no keys to hint at */
 	.kbd,
-	.kbds,
-	.pk-pile {
+	.kbds {
 		display: none;
 	}
 	/* except a chat's Send: a button wearing a keycap, not a hint at a key,
@@ -114,8 +112,7 @@
 	#panel.ph-chat .tn-body {
 		padding-bottom: 0;
 	}
-	#panel .tn-focus,
-	.tn-grip {
+	#panel .tn-focus {
 		display: none;
 	}
 	/* a chat's composer at a phone's type size. At rest, folded, it is a

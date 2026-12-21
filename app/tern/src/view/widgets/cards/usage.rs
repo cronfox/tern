@@ -264,7 +264,7 @@ impl Card for UsageCard {
 		ui!(patch doc, body =>
 			<div>
 				<div class="wgc-head">
-					<span class="wgc-ico" aria-hidden="true">if let Some(icon) = self.icon { <FittedIcon props={icon}/> }</span>
+					<span class="wgc-ico" aria-hidden="true">if let Some(icon) = self.icon { <FittedIcon props={icon.any()}/> }</span>
 					<div class="wgc-name">
 						<span class="wgc-title">{title}</span>
 						<span class="wgc-sub" class:none={sub.is_empty()}>{sub}</span>

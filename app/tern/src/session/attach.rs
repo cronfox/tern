@@ -777,6 +777,11 @@ pub struct SavedPane {
 	/// Files block; older structures have none).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) explorer:       Option<super::ExplorerBlock>,
+	/// A GitHub block's page and history (`None`: not a GitHub block;
+	/// older structures have none, and a window from before them shows a
+	/// shell there).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) github:         Option<super::GitHubBlock>,
 	/// It is a Carly block (older structures have none).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) carly:          bool,
@@ -881,6 +886,7 @@ impl SavedPane {
 			profiler: p.profile().cloned(),
 			disasm: p.disasm().cloned(),
 			explorer: p.explorer().cloned(),
+			github: p.github().cloned(),
 			carly: p.is_carly(),
 			chooser: p.is_chooser(),
 			workplane: p.workplane().copied(),
@@ -919,6 +925,8 @@ impl SavedPane {
 			Pane::disasm_block(id, cwd, disasm.clone())
 		} else if let Some(explorer) = &self.explorer {
 			Pane::explorer_block(id, cwd, explorer.clone())
+		} else if let Some(github) = &self.github {
+			Pane::github_block(id, cwd, github.clone())
 		} else if let Some(canvas) = &self.canvas {
 			Pane::canvas_block(id, cwd, canvas.clone())
 		} else if self.carly {
@@ -955,6 +963,7 @@ impl SavedPane {
 			&& self.profiler.is_none()
 			&& self.disasm.is_none()
 			&& self.explorer.is_none()
+			&& self.github.is_none()
 			&& self.workplane.is_none()
 			&& self.plugin.is_none()
 			&& !self.carly
@@ -3981,6 +3990,10 @@ fn restore_pane(
 				}
 				pane.dir.path = dir;
 			}
+			// Another window went to another page of its GitHub block.
+			if let (Some(block), Some(github)) = (pane.github_mut(), saved.github) {
+				*block = github;
+			}
 			// Another window looked elsewhere: where this one's view
 			// looks stays its own until it moves.
 			if let (Some(block), Some(canvas)) = (pane.canvas_mut(), saved.canvas) {
@@ -4049,6 +4062,8 @@ fn saved_label(saved: &SavedPane) -> String {
 		"Disassembler block"
 	} else if saved.explorer.is_some() {
 		"Files block"
+	} else if saved.github.is_some() {
+		"GitHub block"
 	} else if saved.carly {
 		"Carly block"
 	} else if saved.chooser {
@@ -4111,6 +4126,17 @@ impl Session {
 			pane.waking = true;
 			pane.wake_error = None;
 		}
+	}
+
+	/// Queues `input` for pane `id` and wakes it when sleeping; returns `false`
+	/// when the pane no longer exists.
+	pub(crate) fn wake_with(&mut self, id: u64, input: super::WakeInput) -> bool {
+		let Some(pane) = self.pane_mut(id) else {
+			return false;
+		};
+		pane.wake_queue().push(input);
+		self.wake_pane(id);
+		true
 	}
 
 	/// Pins pane `id` awake (`on`) or lets its daemon put it to sleep again

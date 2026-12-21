@@ -5874,6 +5874,43 @@ mod hibernation {
 	}
 
 	#[test]
+	fn the_quick_terminal_never_sleeps_idle_asked_or_restored() {
+		if stencil_os::user::is_elevated() {
+			return; // OSC resume is disabled for an elevated daemon.
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let (_wakeup, notes) = channel().unwrap();
+		let store = Store::new(Some(dir.path().join("daemon.state")));
+		let mut daemon = hibernating(&dir.path().join("daemon.sock"), store, notes);
+		fed_pane(&mut daemon, 7, QUICK_WINDOW);
+		for manual in [false, true] {
+			assert_eq!(
+				daemon.sleep_blocker(7, manual),
+				Some("it is in the quick terminal"),
+				"manual: {manual}"
+			);
+		}
+		let mut saved = Daemon::snapshot_pane(7, &daemon.panes[&7], 0);
+		daemon.drop_pane(7);
+		saved.program = "/bin/sh".into();
+		saved.args = vec!["-c".into(), "cat".into()];
+		saved.cwd = dir.path().to_string_lossy().into_owned();
+		saved.resume = vec![ResumeRecord {
+			pid:           2,
+			argv:          vec!["/bin/cat".into()],
+			cwd:           None,
+			process_cwd:   None,
+			first_process: true,
+			ancestors:     Vec::new(),
+			user:          stencil_os::user::current_id().unwrap(),
+			started:       Some(1),
+			exited_at_ms:  None,
+		}];
+		assert!(!daemon.restore_lazily(&saved, QUICK_WINDOW), "its hidden tabs start awake");
+		assert!(daemon.restore_lazily(&saved, ""), "another window's hidden tab restores asleep");
+	}
+
+	#[test]
 	fn automatic_sleep_timeout_returns_queued_input_to_the_original_program() {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("ignore-term"), "").unwrap();

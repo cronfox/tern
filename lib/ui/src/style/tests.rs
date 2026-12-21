@@ -2437,6 +2437,54 @@ fn fillers(doc: &mut Document, parent: NodeId, count: usize) {
 }
 
 #[test]
+fn a_has_flip_before_a_later_sibling_subject_restyles_those_subjects_alone() {
+	let mut doc = doc_with(
+		".side:has(.x) ~ .panel{margin-left:7px} .side:has(.x) ~ .foot{margin-right:8px}
+		 .row:has(~ .sel) ~ .row{margin-top:9px}",
+	);
+	let body = doc.body();
+	let early = el(&mut doc, body, Tag::Div, "panel");
+	let side = el(&mut doc, body, Tag::Div, "side");
+	let flag = el(&mut doc, side, Tag::Span, "");
+	let p1 = el(&mut doc, body, Tag::Div, "panel");
+	fillers(&mut doc, p1, 3);
+	let between = el(&mut doc, body, Tag::Div, "");
+	fillers(&mut doc, between, 3);
+	let p2 = el(&mut doc, body, Tag::Div, "panel");
+	let foot = el(&mut doc, body, Tag::Div, "foot");
+	let left = |doc: &mut Document, n| px(&style(doc, n), Property::MarginLeft);
+	let right = |doc: &mut Document, n| px(&style(doc, n), Property::MarginRight);
+	assert_eq!([left(&mut doc, p1), left(&mut doc, p2), right(&mut doc, foot)], [0.0; 3]);
+
+	let restyled = restyled_by(&mut doc, |doc| doc.add_class(flag, "x"));
+	assert_eq!(
+		restyled,
+		[flag, p1, p2, foot],
+		"each rule's later subjects, not every element beside the anchor"
+	);
+	assert_eq!([left(&mut doc, p1), left(&mut doc, p2), right(&mut doc, foot)], [7.0, 7.0, 8.0]);
+	assert_eq!(left(&mut doc, early), 0.0, "a `.panel` before the anchor is no subject");
+
+	doc.remove_class(flag, "x");
+	assert_eq!([left(&mut doc, p1), left(&mut doc, p2), right(&mut doc, foot)], [0.0; 3]);
+
+	// An anchor beside the changed element, not above it, still decides.
+	let list = el(&mut doc, body, Tag::Div, "");
+	let rows: Vec<NodeId> = (0..4)
+		.map(|_| el(&mut doc, list, Tag::Div, "row"))
+		.collect();
+	let top = |doc: &mut Document, n| px(&style(doc, n), Property::MarginTop);
+	assert_eq!(top(&mut doc, rows[1]), 0.0);
+	doc.add_class(rows[3], "sel");
+	assert_eq!([top(&mut doc, rows[1]), top(&mut doc, rows[2]), top(&mut doc, rows[3])], [
+		9.0, 9.0, 9.0
+	]);
+	assert_eq!(top(&mut doc, rows[0]), 0.0, "no `.row` before the first");
+	doc.remove_class(rows[3], "sel");
+	assert_eq!(top(&mut doc, rows[2]), 0.0);
+}
+
+#[test]
 fn an_ancestor_class_change_re_matches_only_descendants_its_selectors_can_reach() {
 	let mut doc = doc_with(
 		".a .b{margin-left:1px} .a>.b{margin-top:2px} .p:not(.a) .n{margin-left:3px}

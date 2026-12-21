@@ -782,6 +782,10 @@ pub(super) fn route(session: &crate::session::Session, id: u64) -> Option<(Strin
 /// [`crate::settings::Settings::link_target`]): a browser block beside the
 /// focused pane, or the default browser.
 pub fn open_link(app: &mut Tern, url: &str) {
+	let focus = app.session.focus_id().unwrap_or_default();
+	if super::github::route(app, focus, url) {
+		return;
+	}
 	if app.session.settings.link_target == LinkTarget::Tern {
 		open(app, url);
 	} else {

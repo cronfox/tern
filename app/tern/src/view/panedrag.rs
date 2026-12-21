@@ -4,8 +4,8 @@
 //! reporting for full-screen programs), so an ⌥-drag would fight both;
 //! instead each pane shows a slim grip (`.tn-grip`, top center on its edge,
 //! clear of the grid; it grows into a dotted pill when pointed at) on hover,
-//! which is the handle (a touch-first window shows a split pane's
-//! outright: fingers hover nothing); a tab's only pane has one too, so it
+//! which is the handle (a tablet shows it outright: fingers hover
+//! nothing); a tab's only pane has one too, so it
 //! can merge into another tab (its own tab closes). A press on a handle,
 //! mouse, pen or finger, arms the drag; past [`THRESHOLD`] px of travel the
 //! pane leaves as a system drag (`Document::start_drag`, HTML5 semantics)
@@ -223,7 +223,8 @@ pub fn mount(app: &mut Tern) {
 /// text; other drags pass on to it.
 pub fn attach_pane(ui: &mut Document, root: NodeId, pane: u64) {
 	ui!(retain ui, root =>
-		<button class="tn-grip" aria-label={tr!("stage.panedrag.pane_menu")} aria-haspopup="menu"
+		<button class="tn-grip" data-gesture-edge="outset"
+			aria-label={tr!("stage.panedrag.pane_menu")} aria-haspopup="menu"
 			on:pointerdown={move |doc, ev| {
 				if ev.button == PointerButton::Auxiliary {
 					ev.prevent();

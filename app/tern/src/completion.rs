@@ -641,6 +641,8 @@ const REMOTE: &[Cmd] = &[
 				Arg::Words(&[("none", "no relay: direct connections only")]),
 			),
 			valued("--relay-ca", "trust this certificate for the relay", Arg::Path),
+			flag("--no-stun", "ask no public STUN server for its address"),
+			flag("--no-portmap", "ask the router for no port mapping"),
 		],
 		..cmd("serve", "the network service in front of session daemons")
 	},

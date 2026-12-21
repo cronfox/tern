@@ -7,7 +7,7 @@ edition.workspace = true
 publish = true
 authors.workspace = true
 license = "MIT"
-repository = "https://github.com/stencil-hq/tern-sdk"
+repository = "https://github.com/stencil-hq/tern"
 
 [lib]
 name = "tern_sdk"

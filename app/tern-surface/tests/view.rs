@@ -8372,6 +8372,140 @@ fn native_command_output_off_shows_blocks_raw_but_keeps_a_pick() {
 }
 
 #[test]
+fn a_blocks_raw_view_fits_full_grid_width_without_wrapping() {
+	let before_of = |pane: &Pane, el: NodeId| {
+		pane
+			.app
+			.ui
+			.node(el)
+			.children
+			.iter()
+			.copied()
+			.find(|&n| pane.app.ui.node(n).pseudo == Some(css::PseudoElement::Before))
+	};
+	for ui_font in [DESIGN_FONT, 16.0] {
+		let mut pane = Pane::new();
+		pane.ui_font = ui_font;
+		// Open a non-chat surface as command lens blocks do (no omp chat skin).
+		pane.screen.feed(&apc("c", &json!({"sf": "s1"})));
+		pane
+			.screen
+			.feed(&apc("o", &json!({"id": "lens1", "mode": "inline", "role": "lens.view.file"})));
+		// Width matching an exact column count exercises the tightest boundary
+		// against `grid_size`: any leftover left padding costs at least one col.
+		let cols = 100usize;
+		let width = cols as f32 * pane.cell.w;
+		pane.app.ui.set_viewport(width, 600.0, 1.0);
+		let rule = "─".repeat(cols);
+		let send = |pane: &mut Pane, ops: Value| {
+			pane.seq += 1;
+			pane
+				.screen
+				.feed(&apc("f", &json!({"sf": "lens1", "s": pane.seq, "ops": ops})));
+		};
+		// Start as `Screen::lens_open` does: running with only an empty raw
+		// child.
+		send(
+			&mut pane,
+			json!([["add", "main", "lens1", null, {"id": "main", "k": "col", "c": [
+				{"id": "b", "k": "block", "p": {"cmd": "bat host.luau", "lens": "view.file", "state": "running"}, "c": [
+					{"id": "raw", "k": "ansi", "p": {"text": ""}},
+				]},
+			]}]]),
+		);
+		pane.sync();
+		pane.sync();
+		let host = pane.app.ui.rect(pane.host).raw();
+		let block = pane.el("b").expect("block drawn");
+		let cue = before_of(&pane, block).expect("running raw block keeps a visible live cue");
+		let cue_r = pane.app.ui.rect(cue).raw();
+		assert!(
+			(cue_r.w - host.w).abs() < 0.1 && cue_r.h >= 1.5,
+			"running cue spans the block top even before output arrives at ui_font={ui_font}: \
+			 cue={cue_r:?} host={host:?}",
+		);
+		// Streaming full-width output while running keeps both the live cue and
+		// the full column width without wrapping.
+		send(&mut pane, json!([["text", "raw", "append", format!("{rule}\nFile: host.luau")]]));
+		pane.sync();
+		pane.sync();
+		let mini = pane.app.ui.query_all(".tv-mini").expect("selector")[0];
+		let r = pane.app.ui.rect(mini).raw();
+		assert!(
+			(r.x - host.x).abs() < 0.1 && (r.w - host.w).abs() < 0.1,
+			"running raw view spans full width at ui_font={ui_font}: mini={r:?} host={host:?}",
+		);
+		assert!(
+			r.y >= cue_r.y + cue_r.h - 0.1,
+			"running cue stays above the text at ui_font={ui_font}: cue={cue_r:?} mini={r:?}",
+		);
+		assert!(
+			(r.h - 2.0 * pane.cell.h).abs() < 0.5,
+			"a {cols}-column rule must not wrap while running at ui_font={ui_font}: height={} \
+			 (expected {})",
+			r.h,
+			2.0 * pane.cell.h,
+		);
+		// Once done with a native view, Native keeps its left rail indent.
+		send(
+			&mut pane,
+			json!([
+				["add", "native", "b", "raw", {"id": "native", "k": "text", "p": {"text": "native view"}}],
+				["set", "b", {"state": "done"}],
+			]),
+		);
+		pane.sync();
+		let body = pane.child(block, "sf-block-body");
+		let native_body_x = pane.app.ui.rect(body).raw().x;
+		assert!(
+			native_body_x > host.x + 5.0,
+			"native view keeps its left rail indent at ui_font={ui_font}: body.x={native_body_x} \
+			 host.x={}",
+			host.x,
+		);
+		assert!(before_of(&pane, block).is_some(), "native view keeps its left rail");
+		// Switching to Raw drops the rail and indent so full-width lines fit.
+		pane.native = false;
+		pane.sync();
+		pane.sync();
+		assert!(before_of(&pane, block).is_none(), "completed raw view drops the rail");
+		let mini = pane.app.ui.query_all(".tv-mini").expect("selector")[0];
+		let r = pane.app.ui.rect(mini).raw();
+		assert!(
+			(r.x - host.x).abs() < 0.1,
+			"raw view aligns flush with column 0 at ui_font={ui_font}: mini.x={} host.x={}",
+			r.x,
+			host.x,
+		);
+		assert!(
+			(r.w - host.w).abs() < 0.1,
+			"raw view spans full width at ui_font={ui_font}: mini.w={} host.w={}",
+			r.w,
+			host.w,
+		);
+		assert!(
+			(r.h - 2.0 * pane.cell.h).abs() < 0.5,
+			"a {cols}-column rule must not wrap at ui_font={ui_font}: height={} (expected {})",
+			r.h,
+			2.0 * pane.cell.h,
+		);
+		// Sanity check: one column past the grid width does wrap onto a third
+		// line.
+		let wider = "─".repeat(cols + 1);
+		send(&mut pane, json!([["set", "raw", {"text": format!("{wider}\nFile: host.luau")}]]));
+		pane.sync();
+		pane.sync();
+		let r = pane.app.ui.rect(mini).raw();
+		assert!(
+			(r.h - 3.0 * pane.cell.h).abs() < 0.5,
+			"a {}-column rule should wrap to 3 lines at ui_font={ui_font}: height={}",
+			cols + 1,
+			r.h,
+		);
+	}
+}
+
+#[test]
 fn terminal_output_selects_with_the_mouse_like_the_grid() {
 	let mut pane = Pane::new();
 	pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
@@ -18167,6 +18301,32 @@ fn a_reply_arriving_under_a_picker_shows_while_it_stays_open() {
 	pane.frame(json!([["add", "a2", "main", null, answer("a2")]]));
 	pane.sync();
 	assert!(opacity(&pane, "a2") < 1.0, "uncovered, a reply fades in again");
+}
+
+#[test]
+fn a_block_joining_a_work_run_under_a_picker_stays_visible() {
+	let mut pane = Pane::new();
+	pane.main(&[answer("a0")]);
+	pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col", "c": [
+		{"id": "pk", "k": "picker", "p": {"size": "md", "items": [{"id": "a", "label": "Alpha"}]}},
+	]}]]));
+	pane.sync();
+	pane.pass(400.0);
+	let el = pane.el("a0").expect("block drawn");
+	pane.app.ui.add_class(el, "sf-work");
+	pane.pass(400.0);
+	let opacity = pane
+		.app
+		.ui
+		.node(el)
+		.style()
+		.computed
+		.number(Property::Opacity)
+		.unwrap_or(1.0);
+	assert_eq!(
+		opacity, 1.0,
+		"a block that joins a work run under a sheet shows, not held at its first frame"
+	);
 }
 
 #[test]

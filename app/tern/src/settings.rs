@@ -527,6 +527,9 @@ pub struct Settings {
 	pub link_click:              LinkClick,
 	/// Where web links open.
 	pub link_target:             LinkTarget,
+	/// Whether github.com pull requests, issues and Actions runs open in a
+	/// GitHub block rather than as web pages (Settings › General › Links).
+	pub github_links:            bool = true,
 	/// Which website data store new browser blocks start in (macOS and
 	/// Linux; other builds keep every page in the shared one).
 	pub browser_data:            BrowserData,
@@ -2044,7 +2047,7 @@ pub const MAX_HIBERNATE_IDLE_MINUTES: u32 = 7 * 24 * 60;
 pub const MAX_HIBERNATE_RSS_MB: u32 = 1024 * 1024;
 
 /// When idle panes hibernate (stop their processes, keeping their screen)
-/// and how they wake.
+/// and how they wake. The quick terminal's panes never do.
 #[settings]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

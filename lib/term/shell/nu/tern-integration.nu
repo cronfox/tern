@@ -554,10 +554,11 @@ do --env {
 		}
 		let keys = ($env.config.keybindings? | default [])
 		if not ($keys | any {|key| ($key.keycode? | default "") == "char_?" }) {
-			# Shifted where the keyboard protocol reports Shift.
+			# Shifted where the keyboard protocol reports Shift. Each binding is
+			# named apart: nu 0.116 warns at startup about names bindings share.
 			$env.config.keybindings = ($keys | append ([none shift] | each {|modifier|
 				{
-					name: tern_ask
+					name: $"tern_ask_($modifier)"
 					modifier: $modifier
 					keycode: "char_?"
 					mode: [emacs vi_insert]

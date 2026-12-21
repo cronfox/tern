@@ -2583,11 +2583,24 @@ impl Client {
 		self.shared.level() >= wire::WIDGET_ACTION_LEVEL
 	}
 
-	/// Hands `action`, a click on a button of plugin `plugin`'s widget card,
-	/// to the plugin's host half ([`Request::WidgetAction`]); nothing to a
-	/// daemon that predates it ([`Self::runs_widget_actions`]).
+	/// Whether the daemon (as its last welcome said) hands the value a widget
+	/// card's slider was let go at to its plugins
+	/// ([`wire::WIDGET_SLIDER_LEVEL`]).
+	pub fn runs_widget_sliders(&self) -> bool {
+		self.shared.level() >= wire::WIDGET_SLIDER_LEVEL
+	}
+
+	/// Hands `action`, a click on a button of plugin `plugin`'s widget card
+	/// or the value its slider was let go at, to the plugin's host half
+	/// ([`Request::WidgetAction`]); nothing to a daemon that predates it
+	/// ([`Self::runs_widget_actions`], [`Self::runs_widget_sliders`]).
 	pub fn widget_action(&self, plugin: &str, action: tern_plugins::widget::WidgetAction) {
-		if !self.runs_widget_actions() {
+		let runs = if action.value.is_some() {
+			self.runs_widget_sliders()
+		} else {
+			self.runs_widget_actions()
+		};
+		if !runs {
 			return;
 		}
 		self.shared.send(&Request::WidgetAction {
@@ -2595,6 +2608,7 @@ impl Client {
 			widget: action.widget,
 			row:    action.row,
 			act:    action.act,
+			value:  action.value,
 		});
 	}
 

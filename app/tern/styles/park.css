@@ -62,7 +62,9 @@
 	height: 140px;
 	pointer-events: none;
 	transition: opacity 0.25s var(--ease);
-	&.has {
+	/* On the phone the drawer lists parked panes. Neither the cards nor
+	   the empty drop target should cover the composer or the key row. */
+	html:not(.tn-phone) &:is(.has, .dragging) {
 		display: block;
 	}
 	&.dodge {
@@ -83,7 +85,6 @@
 	   reads whole instead of cut by the card it lies under */
 	&.dragging {
 		z-index: 29;
-		display: block;
 		pointer-events: auto;
 		opacity: 1;
 	}

@@ -461,9 +461,8 @@ impl Args {
 			.and_then(|(_, v)| v.as_deref())
 	}
 
-	/// The block to start: the command after `--`, `--cwd` (else, with
-	/// `here`, this process's directory), `--keep-open` and
-	/// `--end-on-success`.
+	/// Launch flags. The words after `--` travel separately until the
+	/// script knows which shell the block would run.
 	fn launch(&self, here: bool) -> Launch {
 		let cwd = self.value("--cwd").map(str::to_owned).or_else(|| {
 			here
@@ -472,12 +471,7 @@ impl Args {
 				.map(|d| d.to_string_lossy().into_owned())
 		});
 		Launch {
-			// Quoted for the shell the block runs in, the configured one.
-			command: match super::state::Flavor::of(&crate::settings::Settings::load().shell_program())
-			{
-				Some(shell) => shell.command_line(&self.command),
-				None => crate::browse::command_line(&self.command),
-			},
+			command: None,
 			cwd,
 			keep_open: self.has("--keep-open"),
 			end_on_success: self.has("--end-on-success"),
@@ -550,7 +544,10 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 		},
 		("new", ["session", session]) => {
 			args.allow(&LAUNCH)?;
-			let created = args.script()?.new_session(session, &args.launch(true))?;
+			let created =
+				args
+					.script()?
+					.new_session_with_args(session, &args.launch(true), &args.command)?;
 			print_created(created, json)?;
 			Ok(ExitCode::SUCCESS)
 		},
@@ -561,7 +558,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 				[session] => script.session(session)?,
 				_ => script.shown_session()?,
 			};
-			let created = script.new_tab(session, &args.launch(true))?;
+			let created = script.new_tab_with_args(session, &args.launch(true), &args.command)?;
 			print_created(created, json)?;
 			Ok(ExitCode::SUCCESS)
 		},
@@ -579,7 +576,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			};
 			let mut script = args.script()?;
 			let block = script.resolve(block)?;
-			let created = script.split(block, axis, &args.launch(false))?;
+			let created = script.split_with_args(block, axis, &args.launch(false), &args.command)?;
 			print_created(created, json)?;
 			Ok(ExitCode::SUCCESS)
 		},
@@ -2109,9 +2106,96 @@ mod tests {
 		assert_eq!(args.value("--cwd"), Some("/tmp"));
 		assert!(args.has("--keep-open") && args.has("--json"));
 		let launch = args.launch(false);
-		assert_eq!(launch.command.as_deref(), Some(r"make --cwd 'it'\''s'"));
+		let (_, argv, _) = launch.resolve(String::from("/bin/sh"), &args.command);
+		assert_eq!(argv, ["-c", r"make --cwd 'it'\''s'"]);
 		assert!(launch.keep_open);
 		assert!(Args::parse(strings(&["x", "--until"])).is_err(), "a valued flag needs its value");
 		assert!(args.allow(&["--cwd"]).is_err(), "--keep-open is not allowed there");
+	}
+
+	#[test]
+	fn cmd_launch_preserves_the_program_and_arguments_without_a_shell() {
+		for words in [
+			&["cmd.exe", "/c", "echo hi"][..],
+			&["python", "argvprobe.py", "a b", r#"c "d" e"#, "k&l"],
+			&[r"C:\Program Files\tool.exe", r"C:\tools\x.py", r"C:\a b\", "", "%PATH%", "--"],
+		] {
+			let args =
+				Args::parse(strings(&["tab", "--"]).into_iter().chain(strings(words))).expect("parses");
+			let (program, argv, command) = args
+				.launch(true)
+				.resolve(String::from(r"C:\Windows\System32\CMD.EXE"), &args.command);
+			assert_eq!(program, words[0]);
+			assert_eq!(argv, &words[1..]);
+			assert_eq!(command, None, "no shell text to reinterpret on restart");
+		}
+	}
+
+	#[test]
+	fn cmd_launch_reaches_the_terminal() {
+		#[cfg(windows)]
+		let (words, expected) = (strings(&["--", "cmd.exe", "/c", "echo hi"]), "hi");
+		#[cfg(unix)]
+		let (words, expected) = (
+			strings(&[
+				"--",
+				"/bin/sh",
+				"-c",
+				r#"printf '[%s]' "$@""#,
+				"probe",
+				"a b",
+				r#"c "d" e"#,
+				"k&l",
+				r"C:\tools\x.py",
+				"",
+			]),
+			r#"[a b][c "d" e][k&l][C:\tools\x.py][]"#,
+		);
+		let args = Args::parse(words).expect("parses");
+		let (program, argv, _) = args
+			.launch(false)
+			.resolve(String::from("cmd.exe"), &args.command);
+		let argv: Vec<_> = argv.iter().map(String::as_str).collect();
+		let mut term = stencil_term::Terminal::spawn_command(
+			&program,
+			&argv,
+			&std::env::temp_dir(),
+			80,
+			8,
+			stencil_thread::Wake::Noop,
+		)
+		.expect("spawn");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			term.pump();
+			let output = term
+				.screen()
+				.capture(CaptureFormat::Text, stencil_term::Capture::default());
+			if output.trim() == expected && term.exit_status() == Some(0) {
+				break;
+			}
+			assert!(Instant::now() < deadline, "unexpected output: {output:?}");
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	#[test]
+	fn launch_keeps_shell_commands_and_other_shells() {
+		let resolve = |shell: &str, words: &[&str]| {
+			let args =
+				Args::parse(strings(&["--"]).into_iter().chain(strings(words))).expect("parses");
+			args.launch(false).resolve(shell.to_owned(), &args.command)
+		};
+		let (program, argv, command) = resolve("cmd", &["echo hello & echo world"]);
+		assert_eq!(program, "cmd");
+		assert_eq!(argv, ["/c", "echo hello & echo world"]);
+		assert_eq!(command.as_deref(), Some("echo hello & echo world"));
+		assert_eq!(resolve("cmd", &[]), (String::from("cmd"), Vec::new(), None));
+		let (program, argv, _) = resolve("cmd.exe", &["echo", "hello"]);
+		assert_eq!(program, "cmd.exe");
+		assert_eq!(argv, ["/c", "echo hello"]);
+		let (program, argv, _) = resolve("pwsh.exe", &[r"C:\a b\x.exe", "it's"]);
+		assert_eq!(program, "pwsh.exe");
+		assert_eq!(argv, ["-c", r"& 'C:\a b\x.exe' 'it''s'"]);
 	}
 }

@@ -1814,6 +1814,7 @@ impl Doc for Tern {
 		super::sidebar::sync_width(self);
 		super::inbox::sync_sight(self);
 		super::canvas::tick(self);
+		super::annotate::follow(self);
 		// An occlusion change is an app-frame cause even if no DOM changed.
 		super::procs::tick(self);
 		#[cfg(native)]

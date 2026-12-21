@@ -41,7 +41,7 @@ use crate::{
 	layout::{Axis, Dir},
 	profile::FontStyle,
 	session::{Alert, Session, TabColor, display_path},
-	settings::{Layout, QuickStyle, Settings, ThemePref},
+	settings::{Layout, QuickStyle, Settings},
 };
 
 /// Settle time after a command (ms): animations, then the theme.
@@ -367,6 +367,9 @@ pub enum World {
 	/// Files (Explorer) blocks ([`super::explorer::world`]).
 	#[op(flatten)]
 	Explorer(super::explorer::world::Script),
+	/// GitHub blocks ([`super::github::world`]).
+	#[op(flatten)]
+	GitHub(super::github::world::Script),
 	/// File blocks ([`super::fileworld`]).
 	#[op(flatten)]
 	File(super::fileworld::File),
@@ -1002,6 +1005,7 @@ impl scenario::World for World {
 			Self::Pip(script) => return script.run(app),
 			Self::Files(command) => return command.run(app),
 			Self::Explorer(command) => return super::explorer::world::run(app, command.clone()),
+			Self::GitHub(script) => return script.run(app),
 			Self::File(command) => return command.run(app),
 			Self::Crumbs(script) => return script.run(app),
 			Self::Procs(script) => {
@@ -1708,10 +1712,9 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	}
 	let launch = Launch::parse(args, Path::new(""))?;
 	let settings = if headless {
-		// Shots follow the `appearance` command; goldens are written against
-		// the default layout (tiles) and pick others with `layout`.
+		// Goldens are written against the default layout (tiles) and pick
+		// others with `layout`.
 		Settings {
-			theme: ThemePref::System,
 			// A scenario opts in explicitly when it needs a host's installed
 			// server.
 			lsp: crate::settings::lsp::LspSettings { enabled: false, ..Default::default() },

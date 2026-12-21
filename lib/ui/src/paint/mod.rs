@@ -393,6 +393,7 @@ impl PaintCx<'_> {
 			radii:   gfx::Radii::ZERO,
 			widths:  l.border,
 			padding: l.padding,
+			lines:   None,
 		};
 		let fitted = object_fit(self.style, layout.content_box(), natural);
 		geometry::PxRect::new(geometry::snap_rect(fitted, self.snap, self.doc.scale))

@@ -406,8 +406,7 @@ tern-sdk-figures *files:
 
 # Build the published Tern plugin SDK site (docs.stencil.so/tern/, deployed by the platform
 # repo's `deploy/publish.py docs`) into `out`: the docs mdBook with each page's Markdown beside its HTML
-# (`<page>.md`, for agents). The example plugins and `tern.d.luau` it points to ship in
-# github.com/stencil-hq/tern-sdk (.github/workflows/tern-sdk.yml).
+# (`<page>.md`, for agents).
 [group('tern')]
 tern-sdk-site out="target/tern-sdk-site": (assets "docs")
     #!/usr/bin/env bash

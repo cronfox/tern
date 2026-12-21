@@ -153,6 +153,7 @@ pub const fn default_size(pane: &Pane) -> Size {
 		Body::Workplane(_) => TERMINAL_SIZE,
 		Body::Chooser => FILE_SIZE,
 		Body::Explorer(_) => FILE_SIZE,
+		Body::GitHub(_) => FILE_SIZE,
 	}
 }
 

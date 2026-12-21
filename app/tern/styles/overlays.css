@@ -702,6 +702,10 @@ html.tn-phone .tn-op.tn-colors {
 		width: 280px;
 		display: flex;
 		flex-direction: column;
+		/* a GitHub title, sentences long */
+		&.wide {
+			width: 560px;
+		}
 	}
 	.tn-rename-row,
 	.tn-rename-offer {
@@ -1037,15 +1041,18 @@ html.tn-phone .tn-op.tn-colors {
 		--canvas-handle: light-dark(var(--bg-3), var(--t1));
 	}
 }
-/* the picture's edge on the scrim: a hairline and a soft drop, under the canvas (inset by its
-   handles' margin, annotate.rs HANDLES) */
+/* the result's edge on the scrim: a hairline and a soft drop under the canvas, laid under its
+   box by annotate.rs follow, which paints it the result's white where the box reaches past the
+   picture. Crop mode's box chrome stands for its edge. */
 .tn-an-edge {
 	position: absolute;
-	inset: 12px;
 	border-radius: 2px;
 	box-shadow:
 		0 0 0 1px rgba(255, 255, 255, 0.14),
 		0 24px 64px -20px rgba(0, 0, 0, 0.85);
+}
+.tn-an.cropping .tn-an-edge {
+	box-shadow: none;
 }
 .tn-an-top {
 	position: absolute;
@@ -1642,12 +1649,42 @@ html.tn-touch:not(.tn-desk) .tn-an {
 		&:active {
 			background: var(--row-press);
 		}
+			&.danger {
+				color: var(--bad);
+				.ico {
+					color: inherit;
+				}
+				&:hover {
+					background: var(--bad-tint);
+					color: var(--bad);
+				}
+				&:active {
+					background: var(--bad-tint-strong);
+				}
+			}
 		/* the current choice (a picture in picture's corner): the neutral plate, never accent */
 		&.on {
 			background: var(--fill-3);
 			color: var(--t1);
 		}
 	}
+		/* a held press has turned into its second action (Stop → Kill) */
+		.tn-mi-btn.held {
+			background: var(--bad-tint-strong);
+		}
+		/* a bare row of icon actions is the menu's toolbar: equal cells across its width */
+		.mi-row.bare:has(> .sub > .tn-mi-btns) {
+			height: 30px;
+			padding: 0;
+			> .sub > .tn-mi-btns {
+				flex: 1;
+				> .tn-mi-btn {
+					flex: 1;
+					height: 30px;
+					border-radius: 7px;
+				}
+			}
+		}
 	.mi-sec {
 		padding: 6px 9px 2px;
 	}

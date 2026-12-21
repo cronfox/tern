@@ -496,7 +496,7 @@ impl Git {
 	/// # Errors
 	/// When git fails, or `dir` is missing, a file or outside the clone.
 	fn fetch(&self) -> io::Result<Fetched> {
-		let scratch = clone(&self.url)?;
+		let scratch = clone(&self.url, self.dir.as_deref())?;
 		let dir = match &self.dir {
 			Some(dir) => inside(&scratch.0, dir, &self.url)?,
 			None => scratch.0.clone(),
@@ -588,16 +588,28 @@ fn inside(root: &Path, dir: &str, url: &str) -> io::Result<PathBuf> {
 	}
 }
 
-/// A shallow clone of `url` in a temporary directory.
-fn clone(url: &str) -> io::Result<Scratch> {
+/// A shallow clone of `url` in a temporary directory. With `dir`, the clone
+/// is partial and sparse: only `dir` and the files at the root are checked
+/// out, and only their contents download, so a plugin in a large repository
+/// costs little more than itself.
+fn clone(url: &str, dir: Option<&str>) -> io::Result<Scratch> {
 	let scratch =
 		Scratch(std::env::temp_dir().join(format!("tern-plugin-{}-{}", std::process::id(), nanos())));
-	let output = git()
-		.args(["clone", "--depth", "1", "--quiet", "--"])
-		.arg(url)
-		.arg(&scratch.0)
-		.output();
+	let mut clone = git();
+	clone.args(["clone", "--depth", "1", "--quiet"]);
+	if dir.is_some() {
+		clone.args(["--filter=blob:none", "--sparse"]);
+	}
+	let output = clone.arg("--").arg(url).arg(&scratch.0).output();
 	ran(output, &format!("git clone {url}"))?;
+	if let Some(dir) = dir {
+		let output = git()
+			.arg("-C")
+			.arg(&scratch.0)
+			.args(["sparse-checkout", "set", "--", dir])
+			.output();
+		ran(output, &format!("git sparse-checkout set {dir} in {url}"))?;
+	}
 	Ok(scratch)
 }
 
@@ -871,6 +883,8 @@ mod tests {
 		let tmp = tempfile::tempdir().unwrap();
 		let repo = tmp.path().join("repo");
 		write_package(&repo.join("plugins/x"), "x");
+		fs::create_dir_all(repo.join("other")).unwrap();
+		fs::write(repo.join("other/large"), "").unwrap();
 		run_git(&repo, &["init", "--quiet"]);
 		run_git(&repo, &["config", "user.name", "Test"]);
 		run_git(&repo, &["config", "user.email", "test@example.invalid"]);
@@ -883,6 +897,8 @@ mod tests {
 		let fetched = Git { url: url.clone(), dir: Some("plugins/x".into()) }
 			.fetch()
 			.unwrap();
+		// Only the package's directory is checked out.
+		assert!(!fetched._clone.0.join("other").exists());
 		let plugins = tmp.path().join("plugins");
 		let added = put(&plugins, &fetched.dir, Some(&fetched.origin), false).unwrap();
 

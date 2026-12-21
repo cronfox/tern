@@ -2607,7 +2607,13 @@ fn inline_geom(
 	scale: f32,
 ) -> BoxGeom {
 	let border = geometry::snap_rect(border, at, scale);
-	BoxGeom { border, radii: convert::radii(style, border.w, border.h), widths, padding }
+	BoxGeom {
+		border,
+		radii: convert::radii(style, border.w, border.h),
+		widths,
+		padding,
+		lines: None,
+	}
 }
 
 /// Whether an inline element paints any box decoration.

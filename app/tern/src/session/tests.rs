@@ -600,10 +600,7 @@ fn what_a_program_says_it_does_marks_it_out_of_sight_in_place_of_its_notices() {
 	play(&mut s, 0, &format!("\x1b]7501;state=error:app=omp:msg=QnVpbGQgZmFpbGVk\x07{COMPLETE}"));
 	assert_eq!(turns(&s), 1, "failing is not finishing");
 	assert_eq!(s.tabs.first().and_then(|t| s.tab_alert(t)), Some(Alert::Failed));
-	assert_eq!(entries(&s), [
-		(agent, Alert::Failed, String::from("Build failed")),
-		(agent, Alert::Waiting, String::from("Allow edit?")),
-	]);
+	assert_eq!(entries(&s), [(agent, Alert::Failed, String::from("Build failed"))]);
 	// Progress standing in for a status never says it finished; the
 	// program's notice is what waits.
 	play(&mut s, 1, "\x1b]9;4;3\x07");
@@ -612,6 +609,47 @@ fn what_a_program_says_it_does_marks_it_out_of_sight_in_place_of_its_notices() {
 	assert_eq!(s.pane(other).map(|p| p.signals.turns), Some(0));
 	assert_eq!(entries(&s).first(), Some(&(other, Alert::Waiting, String::from("Complete"))));
 	assert!(!toasted(&s, agent) && toasted(&s, other));
+}
+
+#[test]
+fn background_status_waits_expire_without_consuming_program_notifications() {
+	const BLOCKED: &[u8] = b"\x1b]7501;state=blocked:kind=auth\x07";
+	const IDLE: &[u8] = b"\x1b]7501;state=idle\x07";
+	let mut s = session();
+	let id = s.focus_id().expect("a pane");
+	let feed = stencil_term::Inbox::new();
+	s.pane_mut(id).expect("the pane").term =
+		Some(Terminal::remote(stencil_term::Screen::new(80, 24), Played, &feed));
+	s.new_tab();
+	let play = |s: &mut Session, output: &[u8]| {
+		feed.push(output);
+		s.poll();
+	};
+	let tab_alert = |s: &Session| s.tabs.first().and_then(|tab| s.tab_alert(tab));
+	play(&mut s, BLOCKED);
+	assert_eq!((s.inbox.len(), tab_alert(&s)), (1, Some(Alert::Waiting)));
+	play(&mut s, IDLE);
+	assert_eq!((s.inbox.len(), tab_alert(&s)), (0, None));
+
+	play(&mut s, b"\x1b]7501;state=blocked:kind=auth\x07\x1b]7501;state=idle\x07");
+	assert_eq!((s.inbox.len(), tab_alert(&s)), (0, None), "both reports in one read");
+
+	play(&mut s, b"\x1b]7501;state=clear\x07\x1b]133;A\x07");
+	play(&mut s, b"\x1b]777;notify;Build ready;Check the output\x07");
+	let notice = s.inbox.entries()[0].clone();
+	play(&mut s, BLOCKED);
+	play(&mut s, b"\x1b]7501;state=blocked:id=child:kind=question\x07");
+	play(&mut s, b"\x1b]7501;state=clear:id=child\x07");
+	assert_eq!((s.inbox.len(), tab_alert(&s)), (2, Some(Alert::Waiting)), "root still blocked");
+	play(&mut s, IDLE);
+	assert_eq!(s.inbox.entries(), &[notice]);
+	assert_eq!(tab_alert(&s), Some(Alert::Waiting), "the ordinary notice is still unread");
+
+	play(&mut s, BLOCKED);
+	let taken = s.take_entries(&[s.inbox.entries()[0].seq]);
+	play(&mut s, b"\x1b]7501;state=clear\x07");
+	s.restore_entries(taken);
+	assert_eq!(s.inbox.len(), 1, "Undo does not revive a resolved status wait");
 }
 
 #[test]

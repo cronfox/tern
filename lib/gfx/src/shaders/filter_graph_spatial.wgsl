@@ -103,8 +103,10 @@ fn graph_convolve(p: vec2f) -> vec4f {
 		// At most MAX_KERNEL taps, whatever the parameters hold.
 		let cols = min(order.x, MAX_KERNEL);
 		let rows = min(order.y, MAX_KERNEL / max(cols, 1u));
-		for (var y = 0u; y < rows; y++) {
-			for (var x = 0u; x < cols; x++) {
+		var y = 0u;
+		while (y < rows) {
+			var x = 0u;
+			while (x < cols) {
 				// SVG convolution rotates the coefficient matrix by 180 degrees.
 				let i = count - 1u - y * order.x - x;
 				let weight = data[fp.row + i / 4u][i % 4u];
@@ -116,7 +118,9 @@ fn graph_convolve(p: vec2f) -> vec4f {
 					}
 					sum += weight * tap;
 				}
+				x += 1u;
 			}
+			y += 1u;
 		}
 	}
 	let divisor = fp.v[5].x;

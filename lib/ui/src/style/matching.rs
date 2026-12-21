@@ -790,10 +790,13 @@ pub(super) enum HasReach {
 	/// The anchor and, when an ancestor compound holds the `:has()`, the
 	/// descendants matching the rest of the selector ([`Feature::Has`]).
 	Anchor,
-	/// Just the returned element, the subject right after the anchor.
+	/// Just the returned element: the subject a final `+` or `~` step takes
+	/// after the anchor ([`HasImpact::Next`], [`HasImpact::Later`]).
 	Subject,
 	/// Everything below the anchor's parent, for a sibling dependency
-	/// whose subject is not one adjacent element (`:nth-child(… of :has(.x))`).
+	/// whose subjects are not found from the anchor alone
+	/// (`:nth-child(… of :has(.x))`, a `~` subject after an anchor the
+	/// changed element only stands beside).
 	Siblings,
 }
 
@@ -807,6 +810,9 @@ enum HasImpact {
 	/// A final `+` step selects the subject. Relaxed source and subject
 	/// compounds reject either element when its own features cannot match.
 	Next(Box<[CompiledCompound; 2]>),
+	/// A final `~` step selects the subject: the later siblings matching
+	/// the subject compound, relaxed as for [`Self::Next`].
+	Later(Box<[CompiledCompound; 2]>),
 }
 
 impl HasImpact {
@@ -821,6 +827,9 @@ impl HasImpact {
 			[(Combinator::NextSibling, target)] if subject => {
 				Self::Next(Box::new([source.clone().relaxed(), target.clone().relaxed()]))
 			},
+			[(Combinator::SubsequentSibling, target)] if subject => {
+				Self::Later(Box::new([source.clone().relaxed(), target.clone().relaxed()]))
+			},
 			[(link, _), ..] if link.is_sibling() => Self::Siblings,
 			_ => Self::Anchor,
 		}
@@ -831,7 +840,7 @@ impl HasImpact {
 		match self {
 			Self::Anchor => HasReach::Anchor,
 			Self::Siblings => HasReach::Siblings,
-			Self::Next(_) => HasReach::Subject,
+			Self::Next(_) | Self::Later(_) => HasReach::Subject,
 		}
 	}
 }
@@ -915,8 +924,29 @@ impl HasAnchor {
 		self.depth.is_none_or(|d| level <= d)
 	}
 
-	/// Emits the mark for an affected anchor, or for its adjacent subject
-	/// when the result is consumed by a final `+` step.
+	/// What a flip re-matches. A `~` subject is found from the anchor only
+	/// when anchors are ancestors of the changed element, one per level:
+	/// anchors beside it may be every earlier sibling, and marking each one's
+	/// later siblings would go quadratic in the length of the list.
+	const fn reach(&self) -> HasReach {
+		match self.impact {
+			HasImpact::Later(_) if self.span > 0 => HasReach::Siblings,
+			_ => self.impact.reach(),
+		}
+	}
+
+	/// The bit in [`AncestorDeps::has_anchors`]'s per-element `seen` that
+	/// one mark settles for every anchor of the same reach there: none for a
+	/// `~` subject, since each such rule marks later siblings of its own.
+	const fn seen_bit(&self) -> u8 {
+		match self.reach() {
+			HasReach::Subject if matches!(self.impact, HasImpact::Later(_)) => 0,
+			reach => reach_bit(reach),
+		}
+	}
+
+	/// Emits the mark for an affected anchor, or for the subjects after it
+	/// when the result is consumed by a final `+` or `~` step.
 	fn mark(
 		&self,
 		cx: &MatchCx<'_>,
@@ -924,23 +954,28 @@ impl HasAnchor {
 		seen: &mut u8,
 		out: &mut SmallVec<[(NodeId, HasReach); 4]>,
 	) {
-		let target = if let HasImpact::Next(compounds) = &self.impact {
-			if !SelectorMatcher(*cx).compound_matches(&compounds[0], anchor) {
-				return;
-			}
-			let Some(next) = next_element_sibling(cx.doc, anchor) else {
-				return;
-			};
-			if !SelectorMatcher(*cx).compound_matches(&compounds[1], next) {
-				return;
-			}
-			next
-		} else {
-			anchor
-		};
-		let reach = self.impact.reach();
-		*seen |= reach_bit(reach);
-		out.push((target, reach));
+		let reach = self.reach();
+		let before = out.len();
+		match &self.impact {
+			HasImpact::Next(compounds) | HasImpact::Later(compounds) if reach == HasReach::Subject => {
+				if SelectorMatcher(*cx).compound_matches(&compounds[0], anchor) {
+					let steps = if matches!(self.impact, HasImpact::Next(_)) {
+						1
+					} else {
+						usize::MAX
+					};
+					for subject in cx.following(anchor).take(steps) {
+						if SelectorMatcher(*cx).compound_matches(&compounds[1], subject) {
+							out.push((subject, reach));
+						}
+					}
+				}
+			},
+			_ => out.push((anchor, reach)),
+		}
+		if out.len() > before {
+			*seen |= self.seen_bit();
+		}
 	}
 }
 
@@ -1923,7 +1958,7 @@ impl AncestorDeps {
 				self
 					.has_inside
 					.each_matching(nodes, &nodes[x], change.states, |anchor, meets| {
-						if !((seen & reach_bit(anchor.impact.reach())) == 0
+						if !((seen & anchor.seen_bit()) == 0
 							&& anchor.reaches(level)
 							&& (anchor.group == 0
 								|| ((change.groups | below.unwrap_or(u32::MAX)) & anchor.group) != 0))
@@ -1994,7 +2029,7 @@ impl AncestorDeps {
 							&nodes[sibling],
 							change.states,
 							|anchor, meets| {
-								if !((seen & reach_bit(anchor.impact.reach())) == 0
+								if !((seen & anchor.seen_bit()) == 0
 									&& anchor.reaches(level)
 									&& (anchor.positional || (far && anchor.far) || steps < anchor.span)
 									&& ((level == 0 && change.subtree && (!anchor.far || anchor.span > 1))
@@ -2033,7 +2068,7 @@ impl AncestorDeps {
 								&nodes[sibling],
 								change.states,
 								|anchor, meets| {
-									if (seen & reach_bit(anchor.impact.reach())) != 0
+									if (seen & anchor.seen_bit()) != 0
 										|| !anchor.reaches(level)
 										|| !anchor.positional
 										|| !meets(anchor)
@@ -3396,10 +3431,6 @@ fn sibling_ranges(doc: &Document, id: NodeId) -> (&[NodeId], &[NodeId]) {
 		return (&[], &[]);
 	};
 	(&children[..at], &children[at + 1..])
-}
-
-fn next_element_sibling(doc: &Document, id: NodeId) -> Option<NodeId> {
-	MatchCx::new(doc).following(id).next()
 }
 
 /// The first and last element children of `parent` (ignoring generated

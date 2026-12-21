@@ -417,9 +417,11 @@ fn shade_stroke(pr: Prim, p: vec2f) -> f32 {
 	let offset = h1.y;
 	let round_caps = h1.z > 0.5;
 	var best = 1e9;
-	for (var k = 0u; k < count; k++) {
+	var k = 0u;
+	while (k < count) {
 		var word = data[list + k / 4u];
 		let seg = u32(word[k % 4u]);
+		k += 1u;
 		let a = data[pts + seg];
 		let b = data[pts + seg + 1u];
 		let first = seg == 0u;
@@ -453,13 +455,15 @@ fn shade_stroke(pr: Prim, p: vec2f) -> f32 {
 		// interval (rounding), the last one, measured from the pattern's end.
 		var lo = 0u;
 		var hi = ndash;
-		for (var step = 0u; step < 32u && lo < hi; step++) {
+		var step = 0u;
+		while (step < 32u && lo < hi) {
 			let mid = (lo + hi) / 2u;
 			if local < data[dash + mid].z {
 				hi = mid;
 			} else {
 				lo = mid + 1u;
 			}
+			step += 1u;
 		}
 		var j = lo;
 		var acc: f32;
@@ -577,12 +581,16 @@ fn glyph_blur(pr: Prim, local: vec2f, colored: bool) -> vec4f {
 		let hi = min(vec2i(radius + 1), vec2i(uv.zw - base) - 1);
 		// glyph_sample supplies transparent extension if the last pair
 		// straddles the slot edge.
-		for (var y = lo.y; y <= hi.y; y += 2) {
+		var y = lo.y;
+		while (y <= hi.y) {
 			let py = glyph_pair(y, phase.y, radius, spacing * inv_sigma);
-			for (var x = lo.x; x <= hi.x; x += 2) {
+			var x = lo.x;
+			while (x <= hi.x) {
 				let px = glyph_pair(x, phase.x, radius, spacing * inv_sigma);
 				sum += glyph_sample(uv, center + vec2f(px.x, py.x), layer, colored) * (px.y * py.y);
+				x += 2;
 			}
+			y += 2;
 		}
 	} else {
 		// Scaled or sparse taps need their original bilinear footprints.
@@ -590,22 +598,28 @@ fn glyph_blur(pr: Prim, local: vec2f, colored: bool) -> vec4f {
 		let last = clamp(ceil((uv.zw + vec2f(0.5) - local) / step), vec2f(-f32(radius + 1)), vec2f(f32(radius)));
 		let lo = vec2i(first);
 		let hi = vec2i(last);
-		for (var y = lo.y; y <= hi.y; y++) {
+		var y = lo.y;
+		while (y <= hi.y) {
 			let dy = f32(y) * spacing * inv_sigma;
 			let wy = exp(-0.5 * dy * dy);
-			for (var x = lo.x; x <= hi.x; x++) {
+			var x = lo.x;
+			while (x <= hi.x) {
 				let delta = vec2f(f32(x), f32(y)) * spacing;
 				let dx = f32(x) * spacing * inv_sigma;
 				let weight = wy * exp(-0.5 * dx * dx);
 				sum += glyph_sample(uv, local + delta * ratio, layer, colored) * weight;
+				x += 1;
 			}
+			y += 1;
 		}
 	}
 	// The weights are separable, so their sum is one axis's sum squared.
 	var axis = 0.0;
-	for (var x = -radius; x <= radius; x++) {
+	var x = -radius;
+	while (x <= radius) {
 		let dx = f32(x) * spacing * inv_sigma;
 		axis += exp(-0.5 * dx * dx);
+		x += 1;
 	}
 	return sum / max(axis * axis, 1e-6);
 }

@@ -119,6 +119,9 @@ pub enum Body {
 	Chooser,
 	/// A Files (Explorer/Finder) block ([`explorer`]); runs no program.
 	Explorer(Box<ExplorerBlock>),
+	/// A GitHub block ([`github`]): a repository's pull requests, issues or
+	/// Actions runs; runs no program.
+	GitHub(Box<GitHubBlock>),
 }
 
 impl Body {
@@ -147,6 +150,7 @@ impl Body {
 			Self::Workplane(_) => tern_icons::Icon::Diagram,
 			Self::Chooser => tern_icons::Icon::Plus,
 			Self::Explorer(_) => tern_icons::Icon::Folder,
+			Self::GitHub(block) => block.icon(),
 		}
 	}
 }
@@ -339,6 +343,7 @@ pub enum WakeInput {
 		submit: bool,
 	},
 	Action(serde_json::Value),
+	Move(String),
 	Bytes(Vec<u8>),
 	Paste(String, Vec<(String, Vec<u8>)>),
 }
@@ -396,7 +401,7 @@ impl WakeQueue {
 			.read()
 			.items
 			.iter()
-			.any(|i| matches!(i, WakeInput::Draft { .. }))
+			.any(|i| matches!(i, WakeInput::Draft { .. } | WakeInput::Move(_)))
 	}
 
 	// Once a key goes to the program we cannot predict its effect on the draft.
@@ -482,7 +487,7 @@ impl WakeQueue {
 						text
 					}
 				},
-				WakeInput::Action(_) => {
+				WakeInput::Action(_) | WakeInput::Move(_) => {
 					canceled = true;
 					continue;
 				},
@@ -850,6 +855,11 @@ impl Pane {
 		let sf = surface.id().to_owned();
 		let send = surfaces.features().send;
 		let id = editor.map(|n| n.id().to_owned());
+		let composer = editor.and_then(|field| {
+			std::iter::successors(Some(field), |node| node.parent().and_then(|id| doc.get(id)))
+				.find(|node| part::composer(node) == Some("composer") && !part::asks(node))
+				.map(|node| node.id().to_owned())
+		});
 		// A daemon restores the saved draft before announcing this screen.
 		// Replace that text (not the old editor id, nor an assumed empty draft).
 		let mut len = editor.map_or(0, |n| n.text().encode_utf16().count());
@@ -886,6 +896,14 @@ impl Pane {
 				WakeInput::Action(mut event) => {
 					event["sf"] = Value::String(sf.clone());
 					term.respond(|s| s.surface_event(&event));
+				},
+				WakeInput::Move(dir) => {
+					if let Some(composer) = &composer {
+						let event = json!({
+							"ev": "action", "sf": sf, "id": composer, "act": "session.move", "value": dir,
+						});
+						term.respond(|s| s.surface_event(&event));
+					}
 				},
 				WakeInput::Bytes(bytes) => term.write(&bytes),
 				WakeInput::Paste(text, flavors) => term.paste(&text, flavors),
@@ -1450,6 +1468,7 @@ impl Pane {
 			Body::Workplane(_) => return Some(workplane::TITLE),
 			Body::Chooser => return Some(chooser::TITLE),
 			Body::Explorer(block) => return Some(block.name()),
+			Body::GitHub(block) => return Some(block.name()),
 			Body::Program => {},
 		}
 		self
@@ -1465,12 +1484,11 @@ impl Pane {
 
 	/// The glyph lists of blocks show for it: its body's, or a plugin
 	/// block's own icon.
-	pub fn icon(&self) -> tern_icons::Icon {
+	pub fn icon(&self) -> stencil_icons::AnyIcon {
 		match &self.plugin {
-			Some(plugin) => {
-				tern_surface::icons::named(&plugin.icon).unwrap_or(tern_icons::Icon::Puzzle)
-			},
-			None => self.body.icon(),
+			Some(plugin) => tern_surface::icons::resolve(&plugin.icon)
+				.unwrap_or_else(|| tern_icons::Icon::Puzzle.any()),
+			None => self.body.icon().any(),
 		}
 	}
 

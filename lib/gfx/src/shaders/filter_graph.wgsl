@@ -119,20 +119,23 @@ fn graph_blur(p: vec2f) -> vec4f {
 		let dims = vec2f(textureDimensions(src));
 		let end = min(n + 1, hi[axis]);
 		var i = max(-n, lo[axis]);
-		for (; i + 1 < end; i += 2) {
+		while (i + 1 < end) {
 			let a = graph_weight(i);
 			let b = graph_weight(i + 1);
 			let w = a + b;
 			let uv = (p + dir * (f32(i) + b / max(w, 1e-20))) / dims;
 			sum += textureSampleLevel(src, lin, uv, 0.0) * w;
+			i += 2;
 		}
 		if i < end {
 			sum += textureLoad(src, q + vec2i(dir) * i, 0) * graph_weight(i);
 		}
 		return graph_decode(sum, GRAPH_SRC_ALPHA, false);
 	}
-	for (var i = -n; i <= n; i++) {
+	var i = -n;
+	while (i <= n) {
 		sum += graph_sample_src(p + step * f32(i)) * graph_weight(i);
+		i += 1;
 	}
 	return sum;
 }

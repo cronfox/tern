@@ -1,5 +1,5 @@
-//! Opening sessions (new, loaded, resumed, forked), listing them, and
-//! setting their models, modes and options.
+//! Opening sessions (new, loaded, resumed, forked), moving them to another
+//! folder, listing them, and setting their models, modes and options.
 
 use std::path::{Path, PathBuf};
 
@@ -275,7 +275,41 @@ impl App {
 			.mcp_servers(servers)
 			.additional_directories(dirs)
 			.meta(self.session_meta());
-		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(keep));
+		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(keep, None));
+	}
+
+	/// `session/new` in `place`, standing in for a session the agent can't
+	/// reopen: once it opens, the chat moves there and says why the
+	/// conversation didn't come along.
+	fn renew_in(&mut self, place: Place) {
+		let (servers, dirs) = self.extras(&place.add_dirs);
+		let request = acp::NewSessionRequest::new(place.cwd.clone())
+			.mcp_servers(servers)
+			.additional_directories(dirs)
+			.meta(self.session_meta());
+		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(0, Some(place)));
+	}
+
+	/// The session [`Self::renew_in`] asked for opened as `id`: it says why
+	/// the conversation didn't come along, and the chat moves to `place` as
+	/// it is adopted.
+	pub(super) fn renewed(&mut self, id: &acp::SessionId, place: Place) {
+		self.transcript.notice(
+			Tone::Warning,
+			stencil_i18n::tr!(
+				"app_session.can_t_reopen_sessions_this_is_a_new_one",
+				agent = self.name()
+			),
+		);
+		self.session.moving = Some((id.clone(), place));
+	}
+
+	/// Whether a session is opening: until it answers, what the chat sends
+	/// or where it moves would reach the session it replaces.
+	pub(super) fn opening_session(&self) -> bool {
+		self.requests.in_flight(|p| {
+			matches!(p, Pending::New(..) | Pending::Fork | Pending::Load(_) | Pending::Resume(_))
+		})
 	}
 
 	/// The launch's MCP servers and the directories `add_dirs` as this agent
@@ -333,19 +367,30 @@ impl App {
 	}
 
 	/// Reopens stored session `id` in `place`: `session/load` (the transcript
-	/// replays from empty), else `session/resume`, else a new session. The
+	/// replays from empty, the old one set aside until the load answers),
+	/// else `session/resume`, else a new session in the chat's folder. The
 	/// chat moves to `place` once the session opens.
 	pub(super) fn reopen_in(&mut self, id: acp::SessionId, place: Place) {
 		let caps = self.agent.caps();
 		let load = caps.is_some_and(|c| c.load_session);
 		let resume = caps.is_some_and(|c| c.session_capabilities.resume.is_some());
+		if !load && !resume {
+			let here =
+				Place { cwd: self.launch.cwd.clone(), add_dirs: self.launch.add_dirs.clone() };
+			return self.renew_in(here);
+		}
 		let here = place.cwd == self.launch.cwd && place.add_dirs == self.launch.add_dirs;
-		self.session.moving = (!here && (load || resume)).then(|| (id.clone(), place.clone()));
+		self.session.moving = (!here).then(|| (id.clone(), place.clone()));
 		self.session.opening = Some(id.clone());
 		if load {
 			self.session.observer = None;
 			self.screen.child = None;
-			self.transcript.clear();
+			// A load replacing another keeps the chat set aside first.
+			if self.session.kept.is_none() {
+				self.session.kept = Some(self.transcript.set_aside());
+			} else {
+				self.transcript.clear();
+			}
 			self.transcript.push(Entry::Welcome);
 			let (servers, dirs) = self.extras(&place.add_dirs);
 			let request = acp::LoadSessionRequest::new(id.clone(), place.cwd)
@@ -360,15 +405,63 @@ impl App {
 				.additional_directories(dirs)
 				.meta(self.session_meta());
 			self.request(acp::AGENT_METHOD_NAMES.session_resume, &request, Pending::Resume(id));
-		} else {
+		}
+	}
+
+	/// The session opening as `what` won't open: the chat a load set aside
+	/// comes back, and the move waiting for it is off.
+	pub(super) fn open_failed(&mut self, what: &Pending) {
+		let (Pending::Load(id) | Pending::Resume(id)) = what else {
+			return;
+		};
+		self.session.opening.take_if(|opening| opening == id);
+		self.session.moving.take_if(|(session, _)| session == id);
+		if matches!(what, Pending::Load(_))
+			&& let Some(kept) = self.session.kept.take()
+		{
+			self.transcript.put_back(kept);
+		}
+	}
+
+	/// Moves the chat to `cwd`, the folder Tern's folder chip picked
+	/// (`session.move`): the open session reopens there, the chat following
+	/// it once it opens ([`Self::reopen_in`]); a new one opens there when the
+	/// agent can't reopen it, the chat following it the same way. Not while
+	/// a turn runs or a session opens.
+	pub(super) fn move_session(&mut self, ui: &mut Ui, cwd: PathBuf) {
+		if cwd == self.launch.cwd {
+			return;
+		}
+		if self.prompts.turn.is_some() {
 			self.transcript.notice(
 				Tone::Warning,
-				stencil_i18n::tr!(
-					"app_session.can_t_reopen_sessions_this_is_a_new_one",
-					agent = self.name()
-				),
+				stencil_i18n::tr!("app_session.stop_the_turn_esc_before_moving_to_another_folder")
+					.into_owned(),
 			);
-			self.new_session();
+			return;
+		}
+		if self.opening_session() {
+			self.transcript.notice(
+				Tone::Warning,
+				stencil_i18n::tr!("app_session.wait_for_the_session_to_open_before_moving")
+					.into_owned(),
+			);
+			return;
+		}
+		let reopens = self
+			.agent
+			.caps()
+			.is_some_and(|c| c.load_session || c.session_capabilities.resume.is_some());
+		let place = Place { cwd, add_dirs: self.launch.add_dirs.clone() };
+		match self
+			.session
+			.id
+			.clone()
+			.filter(|_| self.agent.client.is_some())
+		{
+			Some(id) if reopens => self.reopen_in(id, place),
+			Some(_) => self.renew_in(place),
+			None => self.move_to(ui, place),
 		}
 	}
 
@@ -466,6 +559,9 @@ impl App {
 		let replayed = self.session.opening.as_ref() == Some(&id)
 			&& self.agent.caps().is_some_and(|c| c.load_session);
 		self.session.opening = None;
+		if replayed {
+			self.session.kept = None;
+		}
 		if !replayed && self.session.id.as_ref().is_some_and(|old| *old != id) {
 			self.session.observer = None;
 			self.screen.child = None;
