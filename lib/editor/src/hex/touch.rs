@@ -661,16 +661,10 @@ impl HexView {
 	}
 
 	/// Copies the inspected byte's value (hex) with the house toast.
-	fn copy_picked(&self, ui: &mut Document) {
-		let Some(at) = self.inspected() else {
-			return;
-		};
-		let Some(b) = byte(&self.bytes, at) else {
-			return;
-		};
-		let hex = format!("{b:02x}");
-		ui.copy(hex.clone());
-		stencil_kit::toast(ui, &stencil_i18n::tr!("data_hex.copied"), &hex);
+	fn copy_picked(&mut self, ui: &mut Document) {
+		if let Some(at) = self.inspected() {
+			self.copy_range(ui, at..at + 1, true);
+		}
 	}
 
 	/// Closes the inspector; whether it was open (Esc's).

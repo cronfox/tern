@@ -370,6 +370,200 @@ fn unsaved_text_survives_a_crash_through_its_journal() {
 }
 
 #[test]
+fn a_remote_decoder_seeks_beyond_four_gib_without_driving_the_window() {
+	use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("tail.mov");
+	let mut out = std::fs::File::create(&path).unwrap();
+	out.write_all(b"head").unwrap();
+	out.seek(SeekFrom::Start(5 << 30)).unwrap();
+	out.write_all(b"tail").unwrap();
+	drop(out);
+
+	let mut files = Files::new();
+	let file = FileRef { host: 7, path };
+	files.in_process(file.host, &hub());
+	let reader = files
+		.reader(&file, (5 << 30) + 4, Arc::from(&b"head"[..]))
+		.unwrap();
+	let mut cursor = stencil_av::StreamReader::new(reader.clone());
+	let mut buf = [0; 4];
+	cursor.seek(SeekFrom::End(-4)).unwrap();
+	cursor.read_exact(&mut buf).unwrap();
+	assert_eq!(&buf, b"tail");
+	assert_eq!(cursor.read(&mut buf).unwrap(), 0);
+	files.in_process(file.host, &hub());
+	assert_eq!(
+		reader.read_at(1 << 30, &mut buf).unwrap_err().kind(),
+		std::io::ErrorKind::NotConnected
+	);
+}
+
+#[test]
+fn a_stream_can_probe_a_wav_and_fetch_its_waveform_from_the_host() {
+	use stencil_av::StreamSource as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("track.wav");
+	let mut wav = b"RIFF".to_vec();
+	wav.extend_from_slice(&16036u32.to_le_bytes());
+	wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+	wav.extend_from_slice(&8000u32.to_le_bytes());
+	wav.extend_from_slice(&16000u32.to_le_bytes());
+	wav.extend_from_slice(b"\x02\0\x10\0data");
+	wav.extend_from_slice(&16000u32.to_le_bytes());
+	for i in 0..8000 {
+		let level = if i < 4000 { 800i16 } else { 24000 };
+		wav.extend_from_slice(&(if i % 2 == 0 { level } else { -level }).to_le_bytes());
+	}
+	std::fs::write(&path, &wav).unwrap();
+	let mut files = Files::new();
+	let file = FileRef { host: 7, path };
+	files.in_process(file.host, &hub());
+	let reader = files
+		.reader(&file, wav.len() as u64, Arc::from(&wav[..44]))
+		.unwrap();
+	let source = stencil_av::MediaSource::stream(reader.clone(), Some(String::from("wav")));
+	let info = stencil_av::probe_audio(&source).unwrap();
+	assert_eq!((info.sample_rate, info.channels), (8000, 1));
+	let peaks = reader.waveform(16).unwrap();
+	assert_eq!(peaks.len(), 16);
+	assert!(peaks[13] > peaks[2], "{peaks:?}");
+}
+
+#[cfg(desktop)]
+#[test]
+fn an_older_daemon_cannot_accidentally_stream_an_entire_large_log() {
+	use super::wire::{EntryKind, Reply, Stat};
+	use crate::daemon::{client, wire as daemon};
+
+	let (client, sent) = client::recording(daemon::FILE_VIEW_LEVEL - 1, None);
+	let mut files = Files::new();
+	files.connect(7, &client);
+	let file = FileRef { host: 7, path: PathBuf::from("/tmp/build.log") };
+	let doc = files.open_view(&file);
+	let size = 1024 << 20;
+	client.replay(daemon::Reply::File(Reply::Stat {
+		id:   doc,
+		path: String::from("/tmp/build.log"),
+		stat: Ok(Stat { kind: EntryKind::File, size, mtime: 0, read_only: false }),
+	}));
+	assert!(files.poll().any(
+		|e| matches!(e, FileEvent::Failed{ticket,error:Error::TooLarge(n)} if ticket==doc && n==size)
+	));
+	assert!(
+		!sent
+			.lock()
+			.iter()
+			.any(|r| matches!(r, daemon::Request::File(super::wire::Request::Open { .. })))
+	);
+}
+
+#[test]
+fn an_ascii_ar_member_is_not_normalized_as_a_text_document() {
+	let mut archive = String::from("!<arch>\n");
+	let header = format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "a.txt/", 0, 0, 0, "100644", 6);
+	archive.push_str(&header);
+	archive.push_str("test\r\n");
+	let (_dir, path) = fixture("data.a", &archive);
+	let mut files = Files::new();
+	let file = FileRef { host: 7, path };
+	files.in_process(file.host, &hub());
+	let doc = files.open_view(&file);
+	let mut heard = Vec::new();
+	wait(&mut files, &mut heard, |event| {
+		matches!(event, FileEvent::Failed { .. } | FileEvent::Loaded { .. })
+	});
+	assert!(
+		matches!(heard.as_slice(),[FileEvent::Failed{ticket,error:Error::Binary(_)}] if *ticket==doc)
+	);
+	let source = files
+		.reader(&file, archive.len() as u64, Arc::from([]))
+		.unwrap();
+	let raw =
+		stencil_editor::archive_view::ArchiveSource::extract(&*source, "a.txt", None, &|| false)
+			.unwrap();
+	assert_eq!(&*raw, b"test\r\n");
+}
+
+#[cfg(desktop)]
+#[test]
+fn closing_an_archive_during_a_member_read_stops_the_next_window() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	use super::wire::{CHUNK, Reply, Request};
+	use crate::{
+		daemon::{client, wire as daemon},
+		pb::files::{ArchiveRequest, file_view::Op},
+	};
+
+	let (client, sent) = client::recording(daemon::FILE_VIEW_LEVEL, None);
+	let mut files = Files::new();
+	files.connect(7, &client);
+	let file = FileRef { host: 7, path: PathBuf::from("/data/source.zip") };
+	let reader = files.reader(&file, 1 << 30, Arc::from([])).unwrap();
+	let closed = Arc::new(AtomicBool::new(false));
+	let canceled = Arc::clone(&closed);
+	let job = stencil_thread::Builder::new("archive-test", stencil_thread::Qos::User)
+		.spawn(move || {
+			reader.query_cancelable(
+				Op::Archive(ArchiveRequest { member: Some("inner.bin".into()), password: None }),
+				&|| canceled.load(Ordering::Acquire),
+			)
+		})
+		.unwrap();
+	let start = Instant::now();
+	let ticket = loop {
+		if let Some(id) = sent.lock().iter().find_map(|r| match r {
+			daemon::Request::File(Request::View { id, op: Op::Archive(_), .. }) => Some(*id),
+			_ => None,
+		}) {
+			break id;
+		}
+		assert!(start.elapsed() < PATIENCE);
+		thread::yield_now();
+	};
+	closed.store(true, Ordering::Release);
+	client.replay(daemon::Reply::File(Reply::Bytes {
+		id:     ticket,
+		offset: 0,
+		bytes:  vec![1; CHUNK].into(),
+		size:   2 * CHUNK as u64,
+		last:   false,
+	}));
+	assert_eq!(job.join().unwrap().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+	assert!(
+		!sent
+			.lock()
+			.iter()
+			.any(|r| matches!(r, daemon::Request::File(Request::View { op: Op::Next(_), .. })))
+	);
+}
+
+#[test]
+fn a_remote_view_does_not_stream_a_large_log_as_an_editable_replica() {
+	let (_dir, path) = fixture("access.log", "first line\n");
+	let mut files = Files::new();
+	let file = FileRef { host: 4, path };
+	let size = stencil_code::limits::FULL + 1;
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(&file.path)
+		.unwrap()
+		.set_len(size)
+		.unwrap();
+	files.in_process(file.host, &hub());
+	let doc = files.open_view(&file);
+	let mut heard = Vec::new();
+	wait(&mut files, &mut heard, |e| {
+		matches!(e, FileEvent::Failed { .. } | FileEvent::Loaded { .. })
+	});
+	assert!(matches!(heard.as_slice(), [FileEvent::Failed { ticket, error: Error::TooLarge(n) }]
+		if *ticket == doc && *n == size));
+}
+
+#[test]
 fn binary_content_is_refused_as_text_and_read_by_range() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("blob.bin");

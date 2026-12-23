@@ -902,6 +902,25 @@ impl FindBar {
 		}
 	}
 
+	/// A paged document cannot replace matches, including on the phone.
+	pub(crate) fn read_only(&mut self, ui: &mut Document) {
+		self.replaces = false;
+		if self.docked {
+			ui.insert_before(self.row, self.done, None);
+		}
+	}
+
+	pub(crate) fn landed(&mut self, current: Option<Range<usize>>) {
+		self.hits.clear();
+		self.hits.current = current;
+		self.stale = false;
+	}
+
+	pub(crate) fn not_found(&mut self) {
+		self.landed(None);
+		self.hits.done = true;
+	}
+
 	/// The text changed since the last search: step searches again first.
 	pub const fn is_stale(&self) -> bool {
 		self.stale
@@ -1022,12 +1041,9 @@ pub(crate) fn on_action(doc: &mut Document, root: NodeId, action: &FindAction) -
 		},
 		FindAction::SubmitGoto => {
 			let input = view.search.find.query(ui).to_owned();
-			let (line, ..) = view.caret_point(data);
-			if let Some((line, col)) = parse_goto(&input, line + 1) {
-				let from = view.selections().primary().head;
-				view.close_find(ui, data);
-				view.goto(ui, data, line, col);
-				out.push(CodeAction::JumpRecord(from));
+			let from = view.absolute_byte(data, view.selections().primary().head);
+			if view.submit_goto(ui, data, &input) {
+				out.push(CodeAction::JumpRecord(from as usize));
 			}
 			out.push(CodeAction::SelectionChanged);
 		},
@@ -1110,7 +1126,7 @@ pub fn parse_goto(input: &str, current: usize) -> Option<(usize, Option<u32>)> {
 	let n = if let Some(rel) = line.strip_prefix('-') {
 		current.saturating_sub(rel.parse::<usize>().ok()?).max(1)
 	} else if let Some(rel) = line.strip_prefix('+') {
-		current + rel.parse::<usize>().ok()?
+		current.saturating_add(rel.parse::<usize>().ok()?)
 	} else {
 		line.parse::<usize>().ok()?
 	};
@@ -1132,6 +1148,95 @@ pub fn parse_offset(input: &str) -> Option<u64> {
 // ------------------------------------------------------------ code view
 
 impl CodeView {
+	/// Do not accidentally interpret a relative line as relative to the
+	/// beginning of the file while the new absolute origin is in flight.
+	pub(crate) fn submit_goto(
+		&mut self,
+		ui: &mut Document,
+		doc: &crate::Document,
+		input: &str,
+	) -> bool {
+		let (local, ..) = self.caret_point(doc);
+		let Some((line, col)) = parse_goto(input, self.absolute_line(local) + 1) else {
+			return false;
+		};
+		if self.search.find.is_open() {
+			self.close_find(ui, doc);
+		}
+		if input.trim().trim_start_matches(':').starts_with(['-', '+'])
+			&& self.pages.as_ref().is_some_and(|p| p.line.is_none())
+		{
+			self.page_navigation();
+			self.pages.as_mut().unwrap().relative = Some((input.to_owned(), local));
+		} else {
+			self.goto(ui, doc, line, col);
+		}
+		true
+	}
+
+	/// Keep the captured scope in source coordinates for the entire search.
+	fn capture_find_scope(&mut self, ui: &mut Document, doc: &crate::Document) {
+		let selected = self.page_selection(doc);
+		self
+			.search
+			.find
+			.set_within(ui, (!selected.is_empty()).then(|| selected.range()));
+	}
+
+	/// The host searches absolute positions, but the renderer marks only the
+	/// intersection of the captured scope with the current decoded window.
+	pub(crate) fn rebase_page_find(&mut self, doc: &crate::Document, current: Option<Range<usize>>) {
+		self.search.find.landed(current);
+		let Some(mut query) = self.pages.as_ref().and_then(|p| p.query.clone()) else {
+			return;
+		};
+		if let Some(r) = &mut query.within {
+			*r = self.local_byte(doc, r.start as u64)..self.local_byte(doc, r.end as u64);
+			self.search.find.matcher = Matcher::new(&query).ok();
+		}
+	}
+
+	/// Vim searches begin strictly after the supplied cursor (or before it
+	/// when searching backwards), whether the selection is reversed or not.
+	pub(crate) fn paged_find(
+		&mut self,
+		ui: &mut Document,
+		doc: &crate::Document,
+		mut query: Query,
+		back: bool,
+		at: usize,
+	) -> bool {
+		if query.pattern.is_empty() || query.pattern.len() > 4096 {
+			return false;
+		}
+		let matcher = Matcher::new(&query).or_else(|_| {
+			query.regex = false;
+			Matcher::new(&query)
+		});
+		let Ok(matcher) = matcher else {
+			return false;
+		};
+		let from = self.absolute_byte(
+			doc,
+			if back {
+				at
+			} else {
+				doc.text.ceil_char(at.saturating_add(1).min(doc.text.len()))
+			},
+		);
+		let Some(page) = &mut self.pages else {
+			return false;
+		};
+		page.clear_motion();
+		page.query = Some(query.clone());
+		page.target = Some(crate::paged::PageTarget::Find { query, from, back });
+		self.search.find.matcher = Some(matcher);
+		self.search.find.marking = true;
+		self.search.find.landed(None);
+		self.layout(ui, doc);
+		true
+	}
+
 	/// Opens the find bar (⌘F, ⌥⌘F with replace) or go-to (⌃G).
 	pub fn open_find(
 		&mut self,
@@ -1146,11 +1251,16 @@ impl CodeView {
 		if !self.search.find.is_open() {
 			self.input.find_from_text = self.focused(ui);
 		}
+		self.capture_find_scope(ui, doc);
 		self
 			.search
 			.find
-			.set_within(ui, (!p.is_empty()).then(|| p.range()));
-		self.search.find.show(ui, mode, replacing, seed.as_deref());
+			.show(ui, mode, replacing && self.pages.is_none(), seed.as_deref());
+		if mode == Mode::Goto
+			&& let Some(page) = &mut self.pages
+		{
+			page.target = Some(crate::paged::PageTarget::Cancel);
+		}
 		if mode == Mode::Find {
 			self.find_changed(ui, doc);
 		}
@@ -1166,11 +1276,7 @@ impl CodeView {
 		case: bool,
 		regex: bool,
 	) {
-		let selected = self.selections().primary();
-		self
-			.search
-			.find
-			.set_within(ui, (!selected.is_empty()).then(|| selected.range()));
+		self.capture_find_scope(ui, doc);
 		self.search.find.show(ui, Mode::Find, false, None);
 		self.search.find.query_field.set_value(ui, query);
 		for (option, want) in [(FindOption::Case, case), (FindOption::Regex, regex)] {
@@ -1211,6 +1317,11 @@ impl CodeView {
 
 	/// Closes the find bar; focus returns to the text.
 	pub fn close_find(&mut self, ui: &mut Document, doc: &crate::Document) {
+		if self.search.find.mode() == Mode::Find
+			&& let Some(page) = &mut self.pages
+		{
+			page.target = Some(crate::paged::PageTarget::Cancel);
+		}
 		self.search.find.hide(ui);
 		// A finger that found from reading goes back to reading: no
 		// keyboard.
@@ -1229,11 +1340,7 @@ impl CodeView {
 			return;
 		}
 		let text = doc.text.text(sel.range()).into_owned();
-		let selected = self.selections().primary();
-		self
-			.search
-			.find
-			.set_within(ui, (!selected.is_empty()).then(|| selected.range()));
+		self.capture_find_scope(ui, doc);
 		self.search.find.show(ui, Mode::Find, false, Some(&text));
 		self.focus(ui);
 		self.find_changed(ui, doc);
@@ -1247,6 +1354,35 @@ impl CodeView {
 			return;
 		}
 		let from = self.selections().primary().start();
+		if self.pages.is_some() {
+			self.page_navigation();
+			let from = self.absolute_byte(doc, from);
+			let bar = &mut self.search.find;
+			let o = bar.opts;
+			let query = Query {
+				pattern: bar.query(ui).to_owned(),
+				case:    o.case,
+				word:    o.word,
+				regex:   o.regex,
+				within:  if o.within { bar.within.clone() } else { None },
+			};
+			bar.landed(None);
+			bar.matcher = (!query.pattern.is_empty() && query.pattern.len() <= 4096)
+				.then(|| Matcher::new(&query).ok())
+				.flatten();
+			ui.toggle_class(bar.query, "bad", !query.pattern.is_empty() && bar.matcher.is_none());
+			let page = self.pages.as_mut().unwrap();
+			page.query = bar.matcher.as_ref().map(|_| query);
+			page.target = Some(match &page.query {
+				Some(query) => {
+					crate::paged::PageTarget::Find { query: query.clone(), from, back: false }
+				},
+				None => crate::paged::PageTarget::Cancel,
+			});
+			self.rebase_page_find(doc, None);
+			self.layout(ui, doc);
+			return;
+		}
 		if let Some(r) = self.search.find.search(ui, &doc.text, from, waker(doc)) {
 			self.set_selections(ui, doc, Selections::single(Selection::new(r.start, r.end)));
 			self.avoid_bar(ui, doc);
@@ -1273,6 +1409,15 @@ impl CodeView {
 		} else {
 			p.end().max(p.start() + usize::from(p.is_empty()))
 		};
+		if self.pages.is_some() {
+			self.page_navigation();
+			let from = self.absolute_byte(doc, doc.text.ceil_char(from.min(doc.text.len())));
+			let page = self.pages.as_mut().unwrap();
+			if let Some(query) = &page.query {
+				page.target = Some(crate::paged::PageTarget::Find { query: query.clone(), from, back });
+			}
+			return;
+		}
 		if let Some(r) = self.search.find.find_next(&doc.text, from, back) {
 			self.set_selections(ui, doc, Selections::single(Selection::new(r.start, r.end)));
 			self.avoid_bar(ui, doc);
@@ -1318,7 +1463,7 @@ impl CodeView {
 	}
 
 	/// Moves the bar out of the way of the current match.
-	fn avoid_bar(&mut self, ui: &mut Document, doc: &crate::Document) {
+	pub(crate) fn avoid_bar(&mut self, ui: &mut Document, doc: &crate::Document) {
 		let Some(current) = self.search.find.hits.current.clone() else {
 			return;
 		};

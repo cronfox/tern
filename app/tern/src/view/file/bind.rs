@@ -205,7 +205,14 @@ impl Reaction for FilePane {
 				(Some(text), ..) => view.show(ui, Some(text)),
 				(None, Some(bytes), _) => view.show_bytes(ui, bytes),
 				(None, None, Some(pages)) => view.show_pages(ui, pages),
-				(None, None, None) => {},
+				(None, None, None) => {
+					#[cfg(native)]
+					if doc.load == Load::Ready
+						&& let Some(reader) = &doc.remote
+					{
+						show_remote(ui, view, reader, block.goto);
+					}
+				},
 			}
 			// Absence means the opening position has not been applied yet.
 			// Record only after placement; a loading view must not overwrite
@@ -225,21 +232,20 @@ impl Reaction for FilePane {
 				};
 				ui.set_state(root, first);
 			}
-			if doc.load == Load::Ready && text_borrow.is_none() {
+			#[cfg(native)]
+			let remote = doc.remote.is_some();
+			#[cfg(wasm)]
+			let remote = false;
+			if doc.load == Load::Ready && text_borrow.is_none() && !remote {
 				match block.mode {
 					Mode::Audio | Mode::Video if doc.bytes.is_none() => {
 						if crate::session::hosts::on_this_machine(doc.file.host) {
 							view.show_media_path(ui, &doc.file.path);
-						} else if let Some(copy) = &doc.local {
-							view.show_media_path(ui, copy.path());
 						}
 					},
 					Mode::External => {
-						let local = if crate::session::hosts::on_this_machine(doc.file.host) {
-							Some(doc.file.path.as_path())
-						} else {
-							doc.local.as_ref().map(|c| c.0.as_path())
-						};
+						let local = crate::session::hosts::on_this_machine(doc.file.host)
+							.then_some(doc.file.path.as_path());
 						view.show_external(
 							ui,
 							local,
@@ -248,7 +254,7 @@ impl Reaction for FilePane {
 							),
 						);
 					},
-					Mode::Hex if doc.bytes.is_none() && doc.pages.is_none() && doc.fetch.is_none() => {
+					Mode::Hex if doc.bytes.is_none() && doc.pages.is_none() => {
 						want_hex = true;
 					},
 					_ => {},
@@ -274,7 +280,7 @@ impl Reaction for FilePane {
 		}
 		// Consume a target only once its renderer has received it.
 		let placed = doc.load == Load::Ready
-			&& doc.text.is_some()
+			&& (doc.text.is_some() || (doc.paged_text() && block.mode.is_text()))
 			&& (block.goto.is_some() || block.heading.is_some());
 		let viewed = if let (Some(name), Some(model)) = (&block.viewpoint, model_h) {
 			model.with(ui, |ui, model| model.show_viewpoint(ui, name));
@@ -429,7 +435,7 @@ pub(super) fn bind_blocks(app: &mut Tern) {
 		let doc = if let Some(d) = files.doc_of(file) {
 			d.id
 		} else {
-			let doc = files.client.open(file, true);
+			let doc = files.client.open_view(file);
 			files.push_doc(Doc::new(doc, file.clone(), block.kind));
 			doc
 		};
@@ -499,6 +505,13 @@ pub(super) fn follow_kinds(app: &mut Tern) {
 		let Some(block) = session.pane(shown.id).and_then(Pane::file) else {
 			continue;
 		};
+		if doc.paged_text() && block.mode == Mode::Table {
+			// A phone table needs the complete CSV. Its paged representation
+			// is plain read-only source until the user requests editing.
+			session.set_file_kind(shown.id, Kind::Code);
+			session.set_file_mode(shown.id, Mode::Text);
+			continue;
+		}
 		if block.kind == kind {
 			continue;
 		}

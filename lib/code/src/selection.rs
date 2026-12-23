@@ -104,6 +104,14 @@ impl CodeView {
 		col: Option<u32>,
 	) {
 		self.catch_up(doc);
+		if self.pages.is_some() {
+			self.page_navigation();
+			self.pages.as_mut().unwrap().target = Some(crate::paged::PageTarget::Goto(
+				line.saturating_sub(1) as u64,
+				col.unwrap_or(1).saturating_sub(1),
+			));
+			return;
+		}
 		let line = line.clamp(1, doc.text.len_lines()) - 1;
 		self.unfold_hiding(line);
 		let row = self.text.map.row_of(line);
@@ -157,7 +165,14 @@ impl CodeView {
 				// A row an edit re-marked has no line until it is painted again.
 				.filter(|&(line, _)| line != usize::MAX)
 				.unwrap_or((0, 0));
-			stencil_i18n::tr!("editor.position", line = line + 1, column = col + 1)
+			if self.pages.as_ref().is_some_and(|page| page.line.is_none()) {
+				return String::new();
+			}
+			stencil_i18n::tr!(
+				"editor.position",
+				line = self.absolute_line(line) + 1,
+				column = self.absolute_column(line, col).saturating_add(1)
+			)
 		};
 		let Some(vim) = self.vim_status() else {
 			return pos;
@@ -185,8 +200,8 @@ impl CodeView {
 			.map(|s| doc.text.byte_to_char(s.end()) - doc.text.byte_to_char(s.start()))
 			.sum();
 		Facts {
-			line: line + 1,
-			col: col + 1,
+			line: self.absolute_line(line) + 1,
+			col: self.absolute_column(line, col).saturating_add(1),
 			selections: self.sels.len(),
 			selected,
 			eol: doc.meta.stored.eol,
@@ -201,6 +216,9 @@ impl CodeView {
 	/// copy flash; false when there is nothing to copy.
 	pub fn copy(&mut self, ui: &mut stencil_ui::Document, doc: &Document) -> bool {
 		self.catch_up(doc);
+		if self.defer_page_copy(doc) {
+			return true;
+		}
 		let text = edit::copied(&doc.text, &self.sels);
 		if text.is_empty() {
 			return false;

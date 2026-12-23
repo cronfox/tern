@@ -29,6 +29,7 @@ impl Harness {
 				first_line:    0,
 				visible_lines: 10,
 				clipboard:     None,
+				paged:         false,
 			},
 			last: VimOutcome::default(),
 		}
@@ -304,6 +305,68 @@ fn search_forward_backward_star_hash_and_noh() {
 	assert_eq!(h.head(), 0);
 	h.keys(":noh<CR>");
 	assert_eq!(h.vim.status().search, None);
+}
+
+#[test]
+fn paged_jumps_do_not_clamp_to_the_loaded_lines_or_consume_other_prefixes() {
+	use crate::PageMotion::Line;
+
+	let mut h = Harness::new("xGx\nnext");
+	h.ctx.paged = true;
+	h.keys("fG");
+	assert_eq!(h.head(), 1);
+	assert_eq!(h.last.action, None);
+	for (keys, line) in [
+		("G", None),
+		("gg", Some(1)),
+		("500123G", Some(500123)),
+		("500124gg", Some(500124)),
+		(":500125<CR>", Some(500125)),
+	] {
+		h.keys(keys);
+		assert_eq!(h.last.action, Some(HostAction::Page(Line(line))), "{keys}");
+		assert_eq!(h.head(), 1, "{keys} must wait for the requested page");
+		assert!(h.vim.status().pending.is_empty());
+	}
+	h.keys("ggl");
+	assert_eq!(h.head(), 2);
+	h.keys("qa502000Gq@a");
+	assert_eq!(h.last.action, Some(HostAction::Page(Line(Some(502000)))));
+	h.keys("ygg");
+	assert_eq!(h.last.action, None);
+	assert_eq!(h.vim.mode(), VimMode::Normal);
+}
+
+#[test]
+fn paged_search_tracks_the_prompt_direction_across_repeats_and_cancellation() {
+	use crate::{
+		PageMotion::Search,
+		SearchDir::{Backward, Forward},
+	};
+
+	let mut h = Harness::new("foo bar");
+	h.ctx.paged = true;
+	h.keys("n");
+	assert_eq!(h.last.action, None);
+	for (keys, dir, count) in [
+		("3?absent<CR>", Backward, 3),
+		("4N", Forward, 4),
+		("2/ignored<Esc>n", Backward, 1),
+		("/<CR>", Forward, 1),
+		("/absent<CR>", Forward, 1),
+		("N", Backward, 1),
+		(":noh<CR>n", Forward, 1),
+	] {
+		h.keys(keys);
+		assert_eq!(h.last.action, Some(HostAction::Page(Search { dir, count })), "{keys}");
+		assert_eq!(h.vim.status().search.as_deref(), Some("absent"));
+		assert!(!h.vim.status().is_error);
+		assert_eq!(h.head(), 0);
+	}
+	h.keys("*N");
+	assert_eq!(h.last.action, Some(HostAction::Page(Search { dir: Backward, count: 1 })));
+	assert_eq!(h.vim.search().pattern, "foo");
+	assert!(h.vim.search().whole_word);
 }
 
 #[test]

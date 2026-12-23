@@ -216,7 +216,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			apply(app, FileEvent::Meta { doc, meta, version, size, first: false }, now)
 		},
-		FileEvent::Bytes { ticket, offset, bytes, size, last } => {
+		FileEvent::Bytes { ticket, bytes, size, last, .. } => {
 			if let Some(at) = app.files.fetches.iter().position(|f| f.ticket == ticket) {
 				let fetch = &mut app.files.fetches[at];
 				fetch.size = size;
@@ -257,44 +257,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				}
 				return false;
 			}
-			let Some(d) = app
-				.files
-				.docs
-				.iter_mut()
-				.find(|d| d.fetch.as_ref().is_some_and(|f| f.0 == ticket))
-			else {
-				return false;
-			};
-			let Some((_, buffer)) = d.fetch.as_mut() else {
-				return false;
-			};
-			if buffer.capacity() == 0 {
-				buffer.reserve_exact(usize::try_from(size).unwrap_or(0));
-			}
-			let at = usize::try_from(offset).unwrap_or(usize::MAX);
-			if buffer.len() == at {
-				buffer.extend_from_slice(&bytes);
-			}
-			d.size = size;
-			if last {
-				let (_, buffer) = d.fetch.take().unwrap_or_default();
-				let head = &buffer[..buffer.len().min(stencil_editor::SNIFF_LEN)];
-				// The hub found it binary: content that sniffs as text
-				// (NULs past the window) still shows as hex, except compressed
-				// markup (e.g. gzipped man pages) which MarkupView reads from
-				// bytes.
-				let kind = stencil_editor::sniff(&d.file.path, head);
-				d.kind = if kind.is_text() && kind != Kind::Markup {
-					Kind::Hex
-				} else {
-					kind
-				};
-				d.bytes = Some(Arc::from(buffer));
-				d.load = Load::Ready;
-			} else {
-				d.load = Load::Loading { done: offset + bytes.len() as u64, total: size };
-			}
-			true
+			false
 		},
 		FileEvent::Watched { doc, stat } => {
 			watched(app, doc, stat);
@@ -658,12 +621,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				}
 				return true;
 			}
-			let Some(at) = app.files.doc_index.get(&ticket).copied().or_else(|| {
-				app.files
-					.docs
-					.iter()
-					.position(|d| d.fetch.as_ref().is_some_and(|f| f.0 == ticket))
-			}) else {
+			let Some(at) = app.files.doc_index.get(&ticket).copied() else {
 				return false;
 			};
 			let d = &mut app.files.docs[at];
@@ -681,7 +639,6 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 					inspect_document(app, id, size, large, false);
 				},
 				error => {
-					d.fetch = None;
 					tracing::warn!(
 						id = d.id, path = %d.file.path.display(), error = %error, "cannot load file"
 					);

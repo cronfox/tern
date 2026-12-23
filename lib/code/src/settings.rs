@@ -386,6 +386,9 @@ impl CodeView {
 	/// Puts tab stops every `cells` cells (a host's tab size setting).
 	pub fn set_tab_width(&mut self, ui: &mut stencil_ui::Document, doc: &Document, cells: u32) {
 		if self.text.map.set_tab(cells) {
+			if let Some(page) = &mut self.pages {
+				page.measure(&doc.text, self.text.map.tab());
+			}
 			self.rewrap();
 			self.layout(ui, doc);
 		}

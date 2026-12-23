@@ -62,6 +62,11 @@ pub fn phone_more(app: &mut Tern, pane: u64, page: NodeId) {
 		.and_then(|d| d.text.as_ref())
 		.map(|t| t.borrow().meta.stored);
 	let edits = edits(app, pane);
+	let paged = app.files.paged(pane);
+	let can_load = app
+		.files
+		.doc_of_block(pane)
+		.is_some_and(super::Doc::can_load_for_edit);
 	let auto = app.session.settings.files.auto_save;
 	let ui = &mut app.ui;
 
@@ -116,7 +121,19 @@ pub fn phone_more(app: &mut Tern, pane: u64, page: NodeId) {
 
 	phone_sheet::section(ui, page, &stencil_i18n::tr!("files_carly.file_sheets.view"));
 	let view = phone_sheet::group(ui, page, &stencil_i18n::tr!("files_carly.file_sheets.view"));
-	if mode.is_text() {
+	if can_load {
+		Row::new(stencil_i18n::tr!("git.palette.edit_file"))
+			.icon(Icon::Pen)
+			.key("file-edit")
+			.on_click(move |doc| {
+				crate::view::defer(doc, move |app| {
+					phone_sheet::close(app);
+					super::load_for_edit(app, pane);
+				});
+			})
+			.mount(ui, view);
+	}
+	if mode.is_text() && !paged {
 		Row::new(stencil_i18n::tr!("files_carly.file_sheets.wrap_lines"))
 			.icon(Icon::AlignJustify)
 			.key("file-wrap")

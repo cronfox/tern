@@ -28,6 +28,8 @@
 //!   after every change the watcher sees), until [`Request::Unwatch`].
 //! - [`Request::Thumbnail`] → [`Reply::Bytes`] of a bounded preview PNG, never
 //!   bytes of the original media.
+//! - [`Request::View`] → one [`Reply::Bytes`] of a host-computed result; `Next`
+//!   pulls subsequent pieces without overflowing the link.
 //! - [`Request::Edit`] carries a window's change against the hub version it
 //!   last saw (`base`) with its sequence number; the hub transforms it over the
 //!   changes sequenced since, applies it and relays it to every window holding
@@ -321,6 +323,8 @@ pub enum Request {
 		path:   String,
 		/// A missing file opens as a new, empty buffer (saving creates it).
 		create: bool,
+		/// The client can page large files rather than loading them as text.
+		paged:  bool,
 	},
 	/// Pick up `handle` again after the link dropped, from `version` (the
 	/// last the window saw): [`Reply::Edited`]s since, then
@@ -357,6 +361,15 @@ pub enum Request {
 		id:   u64,
 		/// The file.
 		path: String,
+	},
+	/// One piece of a read-only view computed on the host.
+	View {
+		/// Request id, reused for subsequent pieces.
+		id:   u64,
+		/// File on this host, empty for subsequent pieces.
+		path: String,
+		/// Which view to compute or where to continue.
+		op:   pb::file_view::Op,
 	},
 	/// A change to `handle` made against hub version `base`.
 	Edit {
@@ -758,8 +771,14 @@ impl From<&Request> for pb::Request {
 		use pb::request::{self as w, Kind};
 		let _span = tracing::trace_span!("file_request_encode").entered();
 		let kind = match request {
-			Request::Open { id, path, create } => {
-				Kind::Open(w::Open { id: *id, path: path.clone(), create: *create })
+			Request::Open { id, path, create, paged } => Kind::Open(w::Open {
+				id:     *id,
+				path:   path.clone(),
+				create: *create,
+				paged:  *paged,
+			}),
+			Request::View { id, path, op } => {
+				Kind::View(pb::FileView { id: *id, path: path.clone(), op: Some(op.clone()) })
 			},
 			Request::Resume { id, path, handle, replica, version } => Kind::Resume(w::Resume {
 				id:      *id,
@@ -863,7 +882,12 @@ impl TryFrom<pb::Request> for Request {
 		use pb::request::Kind;
 		let _span = tracing::trace_span!("file_request_decode").entered();
 		Ok(match request.kind.ok_or(DecodeError::Unknown)? {
-			Kind::Open(m) => Self::Open { id: m.id, path: m.path, create: m.create },
+			Kind::Open(m) => {
+				Self::Open { id: m.id, path: m.path, create: m.create, paged: m.paged }
+			},
+			Kind::View(m) => {
+				Self::View { id: m.id, path: m.path, op: m.op.ok_or(DecodeError::Unknown)? }
+			},
 			Kind::Resume(m) => Self::Resume {
 				id:      m.id,
 				path:    m.path,
@@ -1688,7 +1712,17 @@ mod tests {
 		let meta = meta();
 		let disk = meta.disk.unwrap();
 		let requests = [
-			Request::Open { id: 1, path: String::from("~/a"), create: true },
+			Request::Open { id: 1, path: String::from("~/a"), create: true, paged: true },
+			Request::View {
+				id:   (1 << 63) + 1,
+				path: String::from("~/song.flac"),
+				op:   pb::file_view::Op::Waveform(240),
+			},
+			Request::View {
+				id:   (1 << 63) + 2,
+				path: String::new(),
+				op:   pb::file_view::Op::Next(1 << 20),
+			},
 			Request::Resume {
 				id:      2,
 				path:    String::from("/a"),

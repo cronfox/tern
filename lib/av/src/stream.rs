@@ -2,8 +2,60 @@
 
 use std::{
 	io::{self, Read, Seek, SeekFrom},
-	sync::Arc,
+	sync::{Arc, Weak},
 };
+
+use parking_lot::Mutex;
+
+// The guard owns the origin's grant. Dropping the sender interrupts
+// decoder startup, including a process waiting for network input.
+struct Grant {
+	_guard: Box<dyn Send>,
+	_live:  flume::Sender<()>,
+}
+
+/// A private loopback capability for one playback attempt. No `Debug` or
+/// `Display`: the address must never appear in diagnostics.
+pub struct PlaybackUrl {
+	pub(crate) address: String,
+	pub(crate) revoked: flume::Receiver<()>,
+	grant:              Arc<Mutex<Option<Grant>>>,
+}
+
+impl PlaybackUrl {
+	/// Holds `guard` until this decoder closes or its view revokes access.
+	pub fn new(address: String, guard: impl Send + 'static) -> Self {
+		let (live, revoked) = flume::bounded(0);
+		let grant = Grant { _guard: Box::new(guard), _live: live };
+		Self { address, revoked, grant: Arc::new(Mutex::new(Some(grant))) }
+	}
+}
+
+/// Revokes a single player's URL on drop, even while the decoder is
+/// opening. A failed decoder does not keep its grant alive through this
+/// scope, and other players of the same source have independent scopes.
+#[derive(Default)]
+pub struct PlaybackScope {
+	active: Mutex<Weak<Mutex<Option<Grant>>>>,
+}
+
+impl PlaybackScope {
+	/// Binds the next backend's capability to this view.
+	pub fn bind(&self, url: &PlaybackUrl) {
+		let previous = std::mem::replace(&mut *self.active.lock(), Arc::downgrade(&url.grant));
+		if let Some(previous) = previous.upgrade() {
+			previous.lock().take();
+		}
+	}
+}
+
+impl Drop for PlaybackScope {
+	fn drop(&mut self) {
+		if let Some(active) = self.active.get_mut().upgrade() {
+			active.lock().take();
+		}
+	}
+}
 
 /// Original container bytes, shared by independent decoder cursors.
 /// The length belongs to this version of the file. Reads may block and must
@@ -24,11 +76,11 @@ pub trait StreamSource: Send + Sync + 'static {
 	fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 
 	/// A private, range-capable URL for players that cannot read a cursor.
-	/// Valid only while the source is held. Never log the URL.
+	/// Mint a separate capability per call. Never log the URL.
 	///
 	/// # Errors
 	/// Returns `Unsupported` when only direct reads are available.
-	fn playback_url(&self) -> io::Result<String> {
+	fn playback_url(&self) -> io::Result<PlaybackUrl> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
 
@@ -140,6 +192,27 @@ mod tests {
 			}
 			Ok(buf.len())
 		}
+	}
+
+	#[test]
+	fn closing_one_scope_revokes_only_its_in_flight_player() {
+		let (guard, closed) = flume::bounded::<()>(0);
+		let (other_guard, other_closed) = flume::bounded::<()>(0);
+		let first = PlaybackUrl::new("http://127.0.0.1:1234/one".into(), guard);
+		let second = PlaybackUrl::new("http://127.0.0.1:1234/two".into(), other_guard);
+		let view = PlaybackScope::default();
+		let handoff = PlaybackScope::default();
+		view.bind(&first);
+		handoff.bind(&second);
+
+		drop(view);
+		assert!(closed.is_disconnected() && first.revoked.is_disconnected());
+		assert!(!other_closed.is_disconnected() && !second.revoked.is_disconnected());
+
+		// A backend that declines a file should not keep its grant alive
+		// merely because the view is still trying other backends.
+		drop(second);
+		assert!(other_closed.is_disconnected());
 	}
 
 	#[test]

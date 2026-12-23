@@ -323,7 +323,7 @@ fn dropped_files_link_relative_to_the_document() {
 
 /// The web client never reads a video or audio file from a disk or
 /// copies it to one: it has neither (`std::env::temp_dir` panics there). A
-/// native client reads its own files from disk and copies the rest.
+/// native client reads its own files from disk and streams live remote files.
 #[test]
 fn the_browser_reads_no_host_file_from_disk_nor_copies_it() {
 	let remote = LOCAL + 1;
@@ -332,7 +332,63 @@ fn the_browser_reads_no_host_file_from_disk_nor_copies_it() {
 	}
 	assert_eq!(ReadFrom::of(LOCAL, false, false), ReadFrom::Disk);
 	assert_eq!(ReadFrom::of(LOCAL, true, false), ReadFrom::Copy, "a revision is not on disk");
-	assert_eq!(ReadFrom::of(remote, false, false), ReadFrom::Copy);
+	assert_eq!(ReadFrom::of(remote, false, false), ReadFrom::Remote);
+	assert_eq!(ReadFrom::of(remote, true, false), ReadFrom::Copy);
+}
+
+/// A distant byte must be reachable from all modes without first building
+/// a local file or allocating a multi-gigabyte document.
+#[test]
+fn remote_large_file_views_can_read_the_tail_past_the_replica_limit() {
+	use std::io::{Seek as _, SeekFrom, Write as _};
+
+	use stencil_editor::file::{PageTarget, TextSource as _};
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let remote = 7;
+	app.files.client.in_process(remote, &hub);
+	let end = 3 << 30;
+	for (name, header, kind) in [
+		("recording.wav", &b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0"[..], Kind::Audio),
+		("movie.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42", Kind::Video),
+		("files.zip", b"PK\x03\x04\x14\0\0\0", Kind::Archive),
+		("data.bin", b"\0binary\0", Kind::Hex),
+		("build.log", b"step 1\n", Kind::Code),
+	] {
+		let file = FileRef { host: remote, path: dir.path().join(name) };
+		let mut out = std::fs::File::create(&file.path).unwrap();
+		out.write_all(header).unwrap();
+		if kind == Kind::Code {
+			out.write_all(&b"work\n".repeat(15000)).unwrap();
+		}
+		out.seek(SeekFrom::Start(end)).unwrap();
+		out.write_all(b"done\n").unwrap();
+		drop(out);
+		let id = app.files.client.open_view(&file);
+		app.files.push_doc(Doc::new(id, file, kind));
+		app.files.peeked = Some(id);
+		until(&mut app, name, |app| {
+			app.files
+				.doc(id)
+				.is_some_and(|d| matches!(d.load, Load::Ready | Load::Failed(_)))
+		});
+		let d = app.files.doc(id).unwrap();
+		assert_eq!(d.load, Load::Ready, "{name}");
+		assert_eq!(d.kind, kind, "{name}");
+		let reader = d.remote.as_ref().unwrap();
+		if kind == Kind::Code {
+			let page = reader
+				.read(&PageTarget::Jump(end), &|| false)
+				.unwrap()
+				.unwrap();
+			assert!(page.text.to_string().ends_with("done\n"));
+		} else {
+			let mut tail = [0; 10];
+			assert_eq!(reader.read_at(end, &mut tail).unwrap(), 5);
+			assert_eq!(&tail[..5], b"done\n");
+		}
+	}
 }
 
 /// A Windows client opens the drive path every way tools write it, not a

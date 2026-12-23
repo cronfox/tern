@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package tern.files;
+
+// All offsets count original bytes. Scans resume without a host-side session:
+// cursor is the next byte to inspect and line its zero-based line number.
+message TextRequest {
+  oneof op {
+    uint64 page = 1;
+    TextGoto goto = 2;
+    TextFind find = 3;
+    uint64 count_to = 4;
+  }
+  uint64 cursor = 5;
+  uint64 line = 6;
+  // Display cells before cursor in its line, including tab expansion.
+  uint64 cells = 7;
+}
+
+message TextGoto {
+  uint64 line = 1;
+  uint64 column = 2;
+}
+
+message TextFind {
+  uint64 start = 1;
+  uint64 end = 2;
+  string pattern = 3;
+  bool back = 4;
+  bool case_sensitive = 5;
+  bool regex = 6;
+  bool word = 7;
+  // Reverse scans partition match starts, not ends. A match may extend
+  // past the current slice into the one already inspected.
+  optional uint64 match_end = 8;
+}
+
+message TextResponse {
+  // A scan with more work returns only its progress, never the scanned text.
+  optional uint64 next = 1;
+  uint64 line = 2;
+  uint64 column = 3;
+  // A completed page contains the byte range [at, end) to reveal. No at
+  // after the final search slice means no match in the requested range.
+  optional uint64 at = 4;
+  uint64 end = 5;
+  uint64 size = 6;
+  uint64 offset = 7;
+  bytes data = 8;
+  optional uint64 first_line = 9;
+  // data is an aligned original-byte window, excluding the file BOM.
+  bool utf16 = 10;
+  bool big_endian = 11;
+  // At next for a continuation, count_to for a count, offset for a page.
+  uint64 cells = 12;
+  // An unknown first_line needs a column lookup too when clipped.
+  bool clipped = 13;
+}

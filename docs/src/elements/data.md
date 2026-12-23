@@ -1637,8 +1637,8 @@ not fetched", "Not in a git repository", or "Can't read the file" (with the reas
 
 **Which file.** `path` is absolute, or relative to the pane's working directory (as an `open` action's path
 resolves). For a program running on another machine (a remote pane, or a shell that ssh'd into an attached host),
-the path is on that machine, and Tern reads it from there as it does for file blocks; a PDF, video or audio file
-there is copied to this machine first, for the platform's reader or player.
+the path is on that machine. In the native apps, audio and video stream from that host as you play or seek.
+Tern plays the original media locally, without waiting for a full download.
 
 **Revisions.** With `rev`, Tern shows the version git stores instead of the file on disk: the object
 `<rev>:<path relative to its repository root>`, where `rev` is a commit-ish (`HEAD`, a sha, `main~2`) or `:0` for

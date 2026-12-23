@@ -58,8 +58,8 @@ pub struct ExOutcome {
 	pub changes: Option<ChangeSet>,
 	/// Optional updated selections (`:<number>`, `:s`, `:sort`).
 	pub sels:    Option<Selections>,
-	/// Whether this command was a jump (`:<number>`).
-	pub jump:    bool,
+	/// Requested one-based line (`:<number>`), before clamping to the rope.
+	pub jump:    Option<usize>,
 	/// Status or error message for the command bar.
 	pub message: Option<String>,
 	/// Whether `message` is an error.
@@ -90,7 +90,7 @@ pub fn execute(
 			.min(rope.len_lines().saturating_sub(1));
 		return ExOutcome {
 			sels: Some(Selections::caret(first_non_blank(rope, line))),
-			jump: true,
+			jump: Some(line_num.max(1)),
 			..ExOutcome::default()
 		};
 	}

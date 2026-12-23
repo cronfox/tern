@@ -43,8 +43,11 @@ pub(in crate::view) fn preview_text(
 }
 
 pub(in crate::view) enum PreviewData {
-	/// A native player reads the file itself, or a streamed local copy.
-	Player(Option<LocalCopy>),
+	/// A native player reads a file on this machine.
+	Player,
+	/// Remote previews use the same seekable sources as a full file block.
+	#[cfg(native)]
+	Remote(Arc<crate::files::reader::Reader>),
 	/// The platform opens the file; another host's path is never passed to it.
 	External,
 	TooLarge,
@@ -69,27 +72,34 @@ pub(in crate::view) fn preview_file(
 			Ok(read) => read,
 			Err(err) => return finish(app, Err(failure(&err))),
 		};
-		let kind = stencil_editor::sniff(&file.path, &head);
+		let source = ReadFrom::here(file.host, false);
+		let kind = source.sniff(&file.path, &head);
 		if !begin(app, kind, size) {
 			return;
 		}
-		let source = ReadFrom::here(file.host, false);
 		if source == ReadFrom::Nowhere && matches!(kind, Kind::Audio | Kind::Video) {
 			return finish(app, Err(browser_player_failure()));
 		}
 		let done = move |app: &mut Tern, data: Result<PreviewData, wire::Error>| {
 			finish(app, data.map(|data| (kind, size, data)).map_err(|e| failure(&e)));
 		};
+		#[cfg(native)]
+		if source == ReadFrom::Remote
+			&& (matches!(kind, Kind::Audio | Kind::Video | Kind::Hex | Kind::Unsupported)
+				|| kind == Kind::Archive && app.files.client.supports_views(file.host))
+		{
+			let data = app
+				.files
+				.remote_reader(&file, size, head.into())
+				.map(PreviewData::Remote);
+			return done(app, data);
+		}
 		if kind == Kind::External {
 			done(app, Ok(PreviewData::External));
 		} else if matches!(kind, Kind::Audio | Kind::Video) && source == ReadFrom::Disk {
-			done(app, Ok(PreviewData::Player(None)));
+			done(app, Ok(PreviewData::Player));
 		} else if !kind.is_text() && kind != Kind::Hex && size > stencil_code::limits::FULL {
 			done(app, Ok(PreviewData::TooLarge));
-		} else if matches!(kind, Kind::Audio | Kind::Video) {
-			stream_copy(app, owner, &file, head, size, move |app, copy| {
-				done(app, copy.map(|c| PreviewData::Player(Some(c))));
-			});
 		} else {
 			let end = size.min(if kind == Kind::Hex {
 				HEX_BYTES

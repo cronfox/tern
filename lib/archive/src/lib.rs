@@ -21,6 +21,7 @@ mod iso;
 mod lzh;
 mod rar;
 mod rpm;
+pub mod seek;
 mod sevenz;
 mod tar;
 #[cfg(test)]
@@ -238,6 +239,14 @@ impl Format {
 	/// then offset-magic formats (tar at 257, ISO 9660 at 32769), and finally
 	/// bounded scans for self-extracting ZIP (EOCD tail) and RAR archives.
 	pub fn sniff(bytes: &[u8]) -> Option<Self> {
+		Self::sniff_head(bytes)
+			.or_else(|| zip::find_end(bytes).map(|_| Self::Zip))
+			.or_else(|| rar::sniff_sfx(bytes).then_some(Self::Rar))
+	}
+
+	/// Only fixed-position signatures. A partial input's end is not the
+	/// archive tail, and must not be interpreted as a central directory.
+	fn sniff_head(bytes: &[u8]) -> Option<Self> {
 		// 1. Magic-at-zero container formats.
 		if bytes.starts_with(b"PK\x03\x04")
 			|| bytes.starts_with(b"PK\x05\x06")
@@ -307,13 +316,6 @@ impl Format {
 			return Some(Self::Iso);
 		}
 
-		// 4. Bounded tail/SFX scans for prepended ZIP or RAR archives.
-		if zip::find_end(bytes).is_some() {
-			return Some(Self::Zip);
-		}
-		if rar::sniff_sfx(bytes) {
-			return Some(Self::Rar);
-		}
 		None
 	}
 

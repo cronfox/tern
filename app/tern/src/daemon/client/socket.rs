@@ -64,6 +64,16 @@ pub(in crate::daemon) trait Transport: Send + Sync {
 	) -> Option<stencil_webview::WebAddresses> {
 		None
 	}
+	/// A private decoder URL bound to this connection. A local socket has
+	/// no remote origin: its decoder opens the local file directly.
+	#[cfg(native)]
+	fn media_url(
+		&self,
+		_path: &str,
+		_wake: &dyn Fn() -> stencil_thread::Wake,
+	) -> io::Result<crate::daemon::remote::MediaUrl> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
 	/// The files the link's pages asked for since the last call
 	/// ([`Client::page_asks`]).
 	#[cfg(native)]

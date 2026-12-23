@@ -14,6 +14,8 @@
 //!   images resolve by relative address under the same grant. Nothing outside
 //!   the folder (and its subfolders) is served: `..` cannot climb out of it,
 //!   and a grant no address of the app's named is refused.
+//! - **Native media**: a [`MediaUrl`] grants only one file, never a folder.
+//!   Each HTTP response asks for the next window only after writing the last.
 //! - **`localhost`**: `http://localhost:N/x` (or `127.0.0.1`, `[::1]`) loads as
 //!   `http://127.0.0.1:Q/x`, a listener of its own for each host port, whose
 //!   connections go over the link to the host's `localhost:N`
@@ -51,7 +53,7 @@ use std::{
 use parking_lot::Mutex;
 use stencil_webview::{WebAddresses, WebRoute};
 use tokio::{
-	io::AsyncWriteExt,
+	io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt},
 	net::{TcpListener, TcpSocket, TcpStream},
 	runtime::Handle,
 	sync::watch,
@@ -59,6 +61,13 @@ use tokio::{
 
 use super::{pages::Tunnels, tunnel};
 use crate::files::wire;
+
+mod media;
+pub use media::MediaUrl;
+
+/// One file-hub chunk outstanding per response. A paused player can fill
+/// its socket and this window, but cannot pull the rest of a movie.
+const WINDOW: u64 = wire::CHUNK as u64;
 
 /// The path on the files server a forwarded port's first address starts
 /// with, then the link's secret and the port here: the page's own address
@@ -72,26 +81,51 @@ const HEAD_WAIT: Duration = Duration::from_secs(30);
 /// ([`Self::piece`], [`Self::fail`]).
 pub struct FileAsk {
 	/// The file on the host.
-	pub path:  String,
-	/// The bytes asked for (`0..u64::MAX`: all).
-	pub range: Range<u64>,
-	/// Where the pieces go.
-	reply:     flume::Sender<Piece>,
+	pub path:          String,
+	/// One window of the requested bytes; `0..0` asks for just the size.
+	pub range:         Range<u64>,
+	/// Also checked when this window reaches the front of the host queue.
+	pub(crate) demand: FileDemand,
+}
+
+/// Whether a queued read still has an HTTP consumer and a live grant.
+#[derive(Clone)]
+pub(crate) struct FileDemand {
+	live:  Option<watch::Receiver<()>>,
+	reply: flume::Sender<Piece>,
+}
+
+impl FileDemand {
+	pub(crate) fn wanted(&self) -> bool {
+		!self.reply.is_disconnected()
+			&& self
+				.live
+				.as_ref()
+				.is_none_or(|live| live.has_changed().is_ok())
+	}
 }
 
 impl FileAsk {
+	pub(crate) fn wanted(&self) -> bool {
+		self.demand.wanted()
+	}
+
 	/// Hands over the next piece of the file: `bytes`, the file's whole
 	/// `size`, and whether it is the `last`. Whether the page still reads
 	/// it: once it hung up (a video seeking elsewhere, say), the rest of the
 	/// file need not cross the link.
 	#[must_use]
 	pub fn piece(&self, bytes: bytes::Bytes, size: u64, last: bool) -> bool {
-		self.reply.send(Piece::Bytes { bytes, size, last }).is_ok()
+		self
+			.demand
+			.reply
+			.try_send(Piece::Bytes { bytes, size, last })
+			.is_ok()
 	}
 
 	/// The file could not be read.
 	pub fn fail(&self, error: wire::Error) {
-		let _ = self.reply.send(Piece::Failed(error));
+		let _ = self.demand.reply.try_send(Piece::Failed(error));
 	}
 }
 
@@ -115,6 +149,8 @@ pub(super) struct Origins {
 	pub(super) origin: Mutex<Option<Arc<Origin>>>,
 	/// What wakes the window when a page asks for a file.
 	pub(super) wake:   OnceLock<stencil_thread::Wake>,
+	/// Only the current connection's single-file grants; `None` while down.
+	media:             Mutex<Option<Vec<media::MediaGrant>>>,
 }
 
 impl Origins {
@@ -157,7 +193,7 @@ impl Origins {
 	pub(super) fn asks(&self) -> Vec<FileAsk> {
 		self
 			.started()
-			.map_or_else(Vec::new, |origin| origin.taken.try_iter().collect())
+			.map_or_else(Vec::new, |origin| origin.taken.try_iter().filter(FileAsk::wanted).collect())
 	}
 }
 
@@ -584,6 +620,17 @@ impl Status {
 	}
 }
 
+/// A single HTTP byte range, end exclusive. Suffixes need a size probe.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+	From(Range<u64>),
+	Suffix(u64),
+}
+
+fn window(start: u64, end: u64) -> Range<u64> {
+	start..end.min(start.saturating_add(WINDOW))
+}
+
 /// A request to the files server.
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
@@ -591,18 +638,30 @@ struct Asked {
 	head:  bool,
 	/// The file on the host.
 	path:  String,
-	/// The `Range` asked for: first byte, and the last (inclusive) if
-	/// named.
-	range: Option<(u64, Option<u64>)>,
+	/// The `Range` asked for, if any.
+	range: Option<ByteRange>,
+	/// A decoder's temporary URL must not leave behind a cached response.
+	media: bool,
 }
 
 impl Asked {
-	/// The bytes to ask the hub for.
+	/// The first window to ask the hub for, before the size is known.
 	fn hub_range(&self) -> Range<u64> {
-		match self.range {
+		match &self.range {
 			_ if self.head => 0..0,
-			Some((first, last)) => first..last.map_or(u64::MAX, |l| l.saturating_add(1)),
-			None => 0..u64::MAX,
+			Some(ByteRange::Suffix(_)) => 0..0,
+			Some(ByteRange::From(range)) => window(range.start, range.end),
+			None => 0..WINDOW,
+		}
+	}
+
+	/// The complete interval advertised to the player, not the hub window.
+	fn body(&self, size: u64) -> Range<u64> {
+		match &self.range {
+			_ if self.head => 0..0,
+			Some(ByteRange::Suffix(len)) => size.saturating_sub(*len)..size,
+			Some(ByteRange::From(range)) => range.start..range.end.min(size),
+			None => 0..size,
 		}
 	}
 
@@ -612,28 +671,27 @@ impl Asked {
 	/// The range starts past its end.
 	fn head(&self, size: u64) -> Result<String, Status> {
 		let kind = content_type(&self.path);
-		let (status, len, range) = match self.range {
-			Some((first, last)) if !self.head && size > 0 => {
-				if first >= size {
-					return Err(Status::Range(size));
-				}
-				let last = last.map_or(size - 1, |l| l.min(size - 1));
-				let range = format!("Content-Range: bytes {first}-{last}/{size}\r\n");
-				("206 Partial Content", last - first + 1, range)
-			},
-			_ => ("200 OK", size, String::new()),
+		let cache = if self.media { "no-store" } else { "no-cache" };
+		let (status, len, range) = if self.range.is_some() && !self.head {
+			let body = self.body(size);
+			if body.is_empty() {
+				return Err(Status::Range(size));
+			}
+			let range = format!("Content-Range: bytes {}-{}/{size}\r\n", body.start, body.end - 1);
+			("206 Partial Content", body.end - body.start, range)
+		} else {
+			("200 OK", size, String::new())
 		};
 		Ok(format!(
 			"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: \
 			 {len}\r\n{range}Accept-Ranges: bytes\r\nCache-Control: \
-			 no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+			 {cache}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
 		))
 	}
 }
 
-/// Request head `head` to the files server, its file resolved under the
-/// grant its path starts with (`root` gives a token's folder).
-fn parse(head: &[u8], root: impl FnOnce(&str) -> Option<String>) -> Result<Asked, Status> {
+/// Parses a request, resolving its target under its file or folder grant.
+fn parse(head: &[u8], file: impl FnOnce(&str) -> Result<String, Status>) -> Result<Asked, Status> {
 	let head = std::str::from_utf8(head).map_err(|_| Status::Bad)?;
 	let mut lines = head.split("\r\n").take_while(|line| !line.is_empty());
 	let mut first = lines.next().ok_or(Status::Bad)?.split(' ');
@@ -647,12 +705,12 @@ fn parse(head: &[u8], root: impl FnOnce(&str) -> Option<String>) -> Result<Asked
 		"HEAD" => true,
 		_ => return Err(Status::Method),
 	};
-	let path = resolve(target, root)?;
+	let path = file(target)?;
 	let range = lines
 		.filter_map(|line| line.split_once(':'))
 		.find(|(name, _)| name.trim().eq_ignore_ascii_case("range"))
 		.and_then(|(_, value)| byte_range(value.trim()));
-	Ok(Asked { head, path, range })
+	Ok(Asked { head, path, range, media: target.starts_with(media::MEDIA) })
 }
 
 /// The file on the host request target `target` (`/<token>/<path>`, any
@@ -689,20 +747,26 @@ fn resolve(target: &str, root: impl FnOnce(&str) -> Option<String>) -> Result<St
 }
 
 /// The single range a `Range` header's `value` asks for (`bytes=a-b`,
-/// `bytes=a-`); `None` for any other (several ranges, a suffix), which is
-/// answered whole.
-fn byte_range(value: &str) -> Option<(u64, Option<u64>)> {
+/// `bytes=a-`, `bytes=-n`); anything else is answered whole.
+fn byte_range(value: &str) -> Option<ByteRange> {
 	let spec = strip_ascii_prefix(value, "bytes=")?.trim();
 	if spec.contains(',') {
 		return None;
 	}
 	let (first, last) = spec.split_once('-')?;
+	if first.trim().is_empty() {
+		return Some(ByteRange::Suffix(last.trim().parse().ok()?));
+	}
 	let first = first.trim().parse().ok()?;
-	let last = match last.trim() {
-		"" => None,
-		last => Some(last.parse().ok().filter(|&l: &u64| l >= first)?),
+	let end = match last.trim() {
+		"" => u64::MAX,
+		last => last
+			.parse()
+			.ok()
+			.filter(|&l: &u64| l >= first)?
+			.saturating_add(1),
 	};
-	Some((first, last))
+	Some(ByteRange::From(first..end))
 }
 
 /// The HTTP type of a file requested from the remote origin.
@@ -846,7 +910,19 @@ async fn serve_file(mut client: TcpStream, origin: Arc<Origin>) {
 		let _ = client.write_all(answer.as_bytes()).await;
 		return;
 	}
-	let asked = match parse(&head, |token| origin.root(token)) {
+	let mut live = None;
+	let asked = match parse(&head, |target| {
+		if !target.starts_with(media::MEDIA) {
+			return resolve(target, |token| origin.root(token));
+		}
+		let (path, lease) = origin
+			.tunnels
+			.upgrade()
+			.and_then(|tunnels| tunnels.origins().media_file(target))
+			.ok_or(Status::Forbidden)?;
+		live = Some(lease);
+		Ok(path)
+	}) {
 		Ok(asked) => asked,
 		Err(status) => {
 			tracing::debug!(?status, "page file refused");
@@ -854,46 +930,103 @@ async fn serve_file(mut client: TcpStream, origin: Arc<Origin>) {
 			return;
 		},
 	};
-	let (reply, pieces) = flume::unbounded();
-	let ask = FileAsk { path: asked.path.clone(), range: asked.hub_range(), reply };
-	if origin.asks.send(ask).is_err() {
-		return;
-	}
-	origin.wake.wake();
-	let mut started = false;
-	loop {
-		let piece = pieces.recv_async().await;
-		let (bytes, size, last) = match piece {
-			Ok(Piece::Bytes { bytes, size, last }) => (bytes, size, last),
-			Ok(Piece::Failed(error)) if !started => {
-				let status = Status::of(&error);
-				tracing::debug!(?status, "page file unread");
-				let _ = client.write_all(status.response().as_bytes()).await;
-				return;
-			},
-			// Failed midway, or the window went: the response ends short.
-			Ok(Piece::Failed(_)) | Err(_) => return,
-		};
-		if !started {
-			started = true;
-			let head = match asked.head(size) {
-				Ok(head) => head,
-				Err(status) => {
-					let _ = client.write_all(status.response().as_bytes()).await;
-					return;
-				},
-			};
-			if client.write_all(head.as_bytes()).await.is_err() || asked.head {
-				return;
-			}
+	if let Some(mut lease) = live {
+		// A seek abandons the old GET even if its hub reply hasn't arrived;
+		// dropping the stream also interrupts a blocked socket write.
+		let (mut read, mut write) = client.split();
+		let mut byte = [0];
+		let active = lease.clone();
+		tokio::select! {
+			biased;
+			_ = lease.changed() => {},
+			_ = read.read(&mut byte) => {},
+			() = stream_file(&mut write, &origin, &asked, Some(&active)) => return,
 		}
-		if client.write_all(&bytes).await.is_err() {
+		// The dropped response has disconnected its channel. Release any
+		// registered fetch even if both of the host's slots remain busy.
+		origin.wake.wake();
+	} else {
+		stream_file(&mut client, &origin, &asked, None).await;
+	}
+}
+
+/// Write a single HTTP response, never asking for the next window until
+/// every piece of this one has reached the socket. Errors after the header
+/// close the connection short rather than appending another response.
+async fn stream_file(
+	client: &mut (impl AsyncWrite + Unpin),
+	origin: &Origin,
+	asked: &Asked,
+	live: Option<&watch::Receiver<()>>,
+) {
+	let mut range = asked.hub_range();
+	let mut file_size = None;
+	let mut end = 0;
+	loop {
+		// The hub normally emits exactly one piece; allow a split reply. A
+		// stalled client must never make the window wait to deliver a piece.
+		let (reply, pieces) = flume::bounded(2);
+		let ask = FileAsk {
+			path:   asked.path.clone(),
+			range:  range.clone(),
+			demand: FileDemand { live: live.cloned(), reply },
+		};
+		if origin.asks.try_send(ask).is_err() {
 			return;
 		}
-		if last {
+		origin.wake.wake();
+		let mut at = range.start;
+		loop {
+			let (bytes, size, last) = match pieces.recv_async().await {
+				Ok(Piece::Bytes { bytes, size, last }) => (bytes, size, last),
+				Ok(Piece::Failed(error)) if file_size.is_none() => {
+					let _ = client
+						.write_all(Status::of(&error).response().as_bytes())
+						.await;
+					return;
+				},
+				Ok(Piece::Failed(_)) | Err(_) => return,
+			};
+			if let Some(expected) = file_size {
+				if size != expected {
+					return;
+				}
+			} else {
+				let head = match asked.head(size) {
+					Ok(head) => head,
+					Err(status) => {
+						let _ = client.write_all(status.response().as_bytes()).await;
+						return;
+					},
+				};
+				if client.write_all(head.as_bytes()).await.is_err() || asked.head {
+					return;
+				}
+				file_size = Some(size);
+				let body = asked.body(size);
+				end = body.end;
+				if matches!(asked.range, Some(ByteRange::Suffix(_))) {
+					at = body.start;
+					break;
+				}
+			}
+			let limit = range.end.min(end);
+			if bytes.len() as u64 > limit - at || client.write_all(&bytes).await.is_err() {
+				return;
+			}
+			at += bytes.len() as u64;
+			if last {
+				if at != limit {
+					return;
+				}
+				break;
+			}
+		}
+		if at == end {
 			let _ = client.shutdown().await;
 			return;
 		}
+		range = window(at, end);
 	}
 }
 

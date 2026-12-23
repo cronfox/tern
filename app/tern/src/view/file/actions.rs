@@ -161,6 +161,17 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 	app.render();
 }
 
+/// Only an explicit edit asks for a complete replica, never switching back
+/// to text from hex. Rebind every split to the same document.
+pub(super) fn load_for_edit(app: &mut Tern, id: u64) {
+	let Some(doc) = app.files.doc_of_block(id).filter(|d| d.can_load_for_edit()) else {
+		return;
+	};
+	app.files.load_replica(doc.id);
+	app.session.set_file_mode(id, Mode::Text);
+	app.render();
+}
+
 fn on_off(on: bool) -> std::borrow::Cow<'static, str> {
 	stencil_i18n::tr!(if on {
 		"prefs.pages.on"

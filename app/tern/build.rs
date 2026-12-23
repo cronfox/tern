@@ -41,8 +41,15 @@ use embed_resource::CompilationResult;
 /// The protocol schema: the daemon's file importing the file hub's and the
 /// canvas hub's, and the network service's handshake importing the
 /// daemon's.
-const PROTOS: [&str; 4] =
-	["proto/daemon.proto", "proto/canvas.proto", "proto/files.proto", "proto/remote.proto"];
+const PROTOS: [&str; 7] = [
+	"proto/daemon.proto",
+	"proto/canvas.proto",
+	"proto/files.proto",
+	"proto/remote.proto",
+	"proto/archive.proto",
+	"proto/hex.proto",
+	"proto/text_pages.proto",
+];
 
 fn main() {
 	protocol();
@@ -94,6 +101,7 @@ fn protocol() {
 	prost_build::Config::new()
 		.bytes(["."])
 		.btree_map(["."])
+		.skip_debug([".tern.files.ArchiveRequest"])
 		.compile_fds(descriptors)
 		.expect("writing the daemon protocol's messages");
 }

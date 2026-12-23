@@ -107,7 +107,10 @@ impl CodeView {
 		let mut cols = if self.text.map.wraps() {
 			0.0
 		} else {
-			Self::content_cols(doc)
+			self
+				.pages
+				.as_ref()
+				.map_or_else(|| Self::content_cols(doc), |page| f64::from(page.widest.1) + 2.0)
 		};
 		// Wrapping follows the document, not transient hints. A row whose
 		// labels push its tail past the viewport can still scroll sideways.

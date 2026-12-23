@@ -1,12 +1,10 @@
-//! A remote host's files for this window's web views.
+//! A remote host's files for this window's web views and native decoders.
 //!
 //! The route of a block on the host ([`addresses`]) has its pages load
 //! `file:` addresses from
 //! the host's loopback server on this machine (`crate::daemon::remote`'s
 //! `origin`), whose reads come here ([`poll`]) and go through the host's
 //! file hub as a file block's do, piece by piece back to the page.
-
-use std::path::PathBuf;
 
 use stencil_webview::WebAddresses;
 
@@ -41,6 +39,18 @@ pub fn addresses(session: &Session, id: u64) -> Option<WebAddresses> {
 /// Reads the files the remote hosts' pages asked for, each handed to its
 /// page as its pieces come (`Fetching::Page`).
 pub fn poll(app: &mut Tern) {
+	// Hangup and revocation wake us even when the hub is busy. Dropping
+	// queued reads here keeps a flurry of seeks from accumulating fetches.
+	let files = &mut app.files;
+	files.fetches.retain(|fetch| {
+		if let Fetching::Page(ask) = &fetch.what
+			&& !ask.wanted()
+		{
+			files.client.cancel_bytes(fetch.ticket);
+			return false;
+		}
+		true
+	});
 	let asked: Vec<_> = app
 		.session
 		.hosts()
@@ -51,9 +61,7 @@ pub fn poll(app: &mut Tern) {
 		.collect();
 	for (host, asks) in asked {
 		for ask in asks {
-			let file = FileRef { host, path: PathBuf::from(&ask.path) };
-			tracing::debug!(path = %ask.path, "page file asked");
-			let ticket = app.files.client.bytes(&file, ask.range.clone());
+			let ticket = app.files.client.page_bytes(host, &ask);
 			app.files.fetches.push(Fetch {
 				ticket,
 				what: Fetching::Page(ask),

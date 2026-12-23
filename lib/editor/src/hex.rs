@@ -25,17 +25,17 @@
 //! scrollbar drags cancel pending wheel travel.
 //!
 //! The bytes are either held whole ([`HexView::set_bytes`]: a text's
-//! encoded bytes, a remote file fetched) or paged from a [`ByteSource`]
-//! ([`HexView::set_source`]: a file on this machine, [`DiskBytes`], of any
-//! size, never read whole). A paged view reads the pages the viewport
+//! encoded bytes) or paged from a [`ByteSource`] ([`HexView::set_source`]:
+//! [`DiskBytes`] or a remote file of any size, never read whole).
+//! A paged view reads the pages the viewport
 //! shows (and one either side) on a worker, keeps the most recently shown
 //! [`limits::HEX_PAGES`], and draws a row whose page is still on its way
-//! as its offset alone. Its find scans the source on a worker in
-//! [`limits::HEX_SCAN`] steps; the marks, the current match and ⌘G come
-//! from the matches counted so far.
+//! as its offset alone. A worker finds matches in [`limits::HEX_SCAN`]
+//! steps, asking the source for offsets when it can search in place.
+//! The marks, the current match and ⌘G come from the matches counted so
+//! far. Copies that need a read also run on a worker.
 
 use std::{
-	borrow::Cow,
 	cell::RefCell,
 	fmt::Write as _,
 	io,
@@ -53,7 +53,7 @@ use stencil_code::{
 	work::{self, Budget, Handle, Task},
 };
 use stencil_encoding::hex;
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 use stencil_kit::rail::{self, Drag, Hit, Mark, Tone};
 use stencil_math::Size;
 use stencil_thread::Wake;
@@ -246,6 +246,22 @@ impl Pattern {
 		None
 	}
 
+	/// Match starts in `hay`, including overlapping matches. Reuse the
+	/// exact matcher across hits rather than rebuilding it for dense runs.
+	pub fn offsets<'a>(&'a self, hay: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+		let exact =
+			(!self.fold && !self.bytes.is_empty()).then(|| memchr::memmem::Finder::new(&self.bytes));
+		let mut from = 0;
+		std::iter::from_fn(move || {
+			let at = match &exact {
+				Some(finder) => from + finder.find(&hay[from..])?,
+				None => self.find(hay, from)?,
+			};
+			from = at + 1;
+			Some(at)
+		})
+	}
+
 	/// The last match starting before `before`.
 	pub fn rfind(&self, hay: &[u8], before: usize) -> Option<usize> {
 		let n = self.bytes.len();
@@ -270,13 +286,29 @@ pub trait ByteSource: Send + Sync + 'static {
 	}
 
 	/// Reads from `offset` into `buf`, filling it unless the end comes
-	/// first; how many bytes it read. Blocking: workers call it (and a
-	/// bounded copy).
+	/// first; how many bytes it read. Blocking: only workers call it.
 	///
 	/// # Errors
 	///
 	/// When the source cannot be read.
 	fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+
+	/// Returns up to `limit` increasing, absolute match offsets in `starts`,
+	/// including matches that finish beyond that range. A worker asks for at
+	/// most [`limits::HEX_SCAN`] possible starts per call. `None` asks it to
+	/// scan the bytes instead (local disk or a host without search support).
+	///
+	/// # Errors
+	///
+	/// When the search failed. Never retry a failed query as a raw download.
+	fn search(
+		&self,
+		_pattern: &Pattern,
+		_starts: Range<usize>,
+		_limit: usize,
+	) -> io::Result<Option<Vec<usize>>> {
+		Ok(None)
+	}
 }
 
 /// A file on this machine, read a page at a time (never whole).
@@ -338,7 +370,17 @@ fn read_once(_: &std::fs::File, _: u64, _: &mut [u8]) -> io::Result<usize> {
 }
 
 /// A page read on a worker: its index and bytes (or why not).
-type PageRead = (u64, Result<Arc<[u8]>, String>);
+type PageRead = (u64, io::Result<Arc<[u8]>>);
+
+/// Show a localized reason, not a remote error string (which can include
+/// private paths or arbitrary diagnostics supplied by the other host).
+fn read_failure(kind: io::ErrorKind) -> std::borrow::Cow<'static, str> {
+	match kind {
+		io::ErrorKind::NotConnected => stencil_i18n::tr!("file_failure.disconnected"),
+		io::ErrorKind::PermissionDenied => stencil_i18n::tr!("file_failure.denied"),
+		_ => stencil_i18n::tr!("data_markup.read_stopped"),
+	}
+}
 
 /// Reads pages of a source on a worker.
 struct ReadPages {
@@ -369,11 +411,76 @@ impl Task for ReadPages {
 			if let Err(e) = &read {
 				tracing::debug!(page, error = %e, "cannot read a hex page");
 			}
-			out.push((page, read.map_err(|e| e.to_string())));
+			out.push((page, read));
 			if budget.over() {
 				return self.next >= self.pages.len();
 			}
 		}
+		true
+	}
+}
+
+/// Appends one piece of a selection as spaced hex.
+fn append_hex(text: &mut String, bytes: &[u8]) {
+	for b in bytes {
+		if !text.is_empty() {
+			text.push(' ');
+		}
+		let _ = write!(text, "{b:02x}");
+	}
+}
+
+/// One contiguous part of a paged copy: held bytes or a bounded read.
+struct CopyPart {
+	/// Within the held page, or absolute when reading the source.
+	range: Range<usize>,
+	/// The page if already resident when the user asked to copy.
+	page:  Option<Arc<[u8]>>,
+}
+
+/// Reads and formats a selection without making the UI wait for the source.
+struct CopyPaged {
+	/// The file at the time of the copy.
+	source: Arc<dyn ByteSource>,
+	/// Parts in selection order.
+	parts:  std::vec::IntoIter<CopyPart>,
+	/// Scratch for missing bytes.
+	buf:    Vec<u8>,
+	/// The clipboard text so far.
+	text:   String,
+}
+
+impl Task for CopyPaged {
+	type Out = io::Result<String>;
+
+	fn run(&mut self, budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
+		if self.text.is_empty() {
+			let len: usize = self.parts.as_slice().iter().map(|p| p.range.len()).sum();
+			self.text.reserve_exact(3 * len);
+		}
+		while let Some(part) = self.parts.next() {
+			let bytes = if let Some(page) = &part.page {
+				&page[part.range]
+			} else {
+				self.buf.resize(part.range.len(), 0);
+				match self.source.read_at(part.range.start as u64, &mut self.buf) {
+					Ok(n) if n == self.buf.len() => &self.buf[..],
+					Ok(_) => {
+						out.push(Err(io::ErrorKind::UnexpectedEof.into()));
+						return true;
+					},
+					Err(e) => {
+						out.push(Err(e));
+						return true;
+					},
+				}
+			};
+			append_hex(&mut self.text, bytes);
+			if budget.over() && self.parts.len() > 0 {
+				return false;
+			}
+		}
+		out.push(Ok(std::mem::take(&mut self.text)));
 		true
 	}
 }
@@ -394,6 +501,10 @@ struct Pager {
 	inflight: Vec<u64>,
 	/// Pages to read next.
 	queued:   Vec<u64>,
+	/// A layout must not continuously requeue failed pages.
+	failed:   HashSet<u64>,
+	/// The latest copy and whether it came from the touch inspector.
+	copying:  Option<(Handle<io::Result<String>>, bool)>,
 	/// Why the last failed read failed.
 	error:    Option<String>,
 }
@@ -410,6 +521,8 @@ impl Pager {
 			reading: None,
 			inflight: Vec::new(),
 			queued: Vec::new(),
+			failed: HashSet::default(),
+			copying: None,
 			error: None,
 		}
 	}
@@ -437,12 +550,75 @@ impl Pager {
 		Some(n)
 	}
 
+	/// Copies a single held span immediately. Otherwise snapshot held pages
+	/// and coalesce gaps into reads no larger than a find stride.
+	fn copy(&mut self, range: Range<usize>, inspector: bool, waker: &Wake) -> Option<String> {
+		self.copying = None;
+		let len = range.len().min(limits::HEX_COPY);
+		let end = range.start + len;
+		let mut at = range.start;
+		let mut parts: Vec<CopyPart> = Vec::new();
+		while at < end {
+			let offset = at % limits::HEX_PAGE;
+			let n = (limits::HEX_PAGE - offset).min(end - at);
+			if let Some((page, _)) = self.pages.get(&Self::page_of(at))
+				&& offset + n <= page.len()
+			{
+				if n == len {
+					let mut text = String::with_capacity(3 * n);
+					append_hex(&mut text, &page[offset..offset + n]);
+					return Some(text);
+				}
+				parts.push(CopyPart { range: offset..offset + n, page: Some(Arc::clone(page)) });
+			} else if let Some(last) = parts.last_mut()
+				&& last.page.is_none()
+				&& last.range.len() + n <= limits::HEX_SCAN
+			{
+				last.range.end += n;
+			} else {
+				parts.push(CopyPart { range: at..at + n, page: None });
+			}
+			at += n;
+		}
+		let task = CopyPaged {
+			source: Arc::clone(&self.source),
+			parts:  parts.into_iter(),
+			buf:    Vec::new(),
+			text:   String::new(),
+		};
+		self.copying = Some((work::spawn(task, waker.clone()), inspector));
+		None
+	}
+
+	/// The clipboard is changed only for a successful, still-current copy.
+	fn pull_copy(&mut self, ui: &mut Document) -> Option<(String, bool)> {
+		let (handle, inspector) = self.copying.as_ref()?;
+		let mut copied = None;
+		let done = handle.drain(|result| match result {
+			Ok(text) => copied = Some((text, *inspector)),
+			Err(e) => {
+				self.error = Some(e.to_string());
+				stencil_kit::toast_level(
+					ui,
+					stencil_kit::ToastLevel::Error,
+					&stencil_i18n::tr!("data_hex.copy"),
+					&read_failure(e.kind()),
+				);
+			},
+		});
+		if done {
+			self.copying = None;
+		}
+		copied
+	}
+
 	/// Wants pages `pages` (the viewport's): reads those not held or on
 	/// their way; earlier wants not read yet are dropped.
 	fn want(&mut self, pages: RangeInclusive<u64>, waker: &Wake) {
 		self.queued.retain(|p| pages.contains(p));
 		for page in pages {
 			if !self.pages.contains_key(&page)
+				&& !self.failed.contains(&page)
 				&& !self.inflight.contains(&page)
 				&& !self.queued.contains(&page)
 			{
@@ -467,23 +643,63 @@ impl Pager {
 		self.reading = Some(work::spawn(task, waker.clone()));
 	}
 
-	/// Takes in the pages read; whether any arrived.
-	fn pull(&mut self, waker: &Wake) -> bool {
+	/// Offer one retry for failed pages, scoped to this source. A toast can
+	/// outlive its file or the entire view.
+	fn offer_retry(&self, ui: &mut Document, root: NodeId, kind: io::ErrorKind) {
+		let source = Arc::downgrade(&self.source);
+		stencil_kit::toast_action(
+			ui,
+			stencil_kit::ToastLevel::Error,
+			&stencil_i18n::tr!("data_hex.region"),
+			&read_failure(kind),
+			&stencil_i18n::tr!("file_actions.try_again"),
+			"",
+			move |ui| {
+				HexHandle::from_root(root).with(ui, |ui, view| {
+					if let Bytes::Paged(pager) = &mut view.bytes
+						&& source
+							.upgrade()
+							.is_some_and(|s| Arc::ptr_eq(&s, &pager.source))
+						&& !ui.has_class(root, "ed-off")
+					{
+						// The failed page may still belong to a partially
+						// delivered batch. Re-plan from the current viewport.
+						pager.reading = None;
+						pager.inflight.clear();
+						pager.queued.clear();
+						pager.failed.clear();
+						pager.error = None;
+						view.layout(ui);
+					}
+				});
+			},
+		);
+	}
+
+	/// Takes in the pages read; whether any bytes arrived.
+	fn pull(&mut self, ui: &mut Document, root: NodeId, waker: &Wake) -> bool {
 		let Some(handle) = &self.reading else {
 			return false;
 		};
-		let (pages, error, clock) = (&mut self.pages, &mut self.error, &mut self.clock);
 		let mut any = false;
-		let done = handle.drain(|(page, read)| {
-			any = true;
-			match read {
-				Ok(bytes) => {
-					*clock += 1;
-					pages.insert(page, (bytes, *clock));
-				},
-				Err(why) => *error = Some(why),
-			}
+		let mut notice = None;
+		let done = handle.drain(|(page, read)| match read {
+			Ok(bytes) => {
+				any = true;
+				self.clock += 1;
+				self.pages.insert(page, (bytes, self.clock));
+			},
+			Err(why) => {
+				if self.failed.is_empty() {
+					notice = Some(why.kind());
+				}
+				self.failed.insert(page);
+				self.error = Some(why.to_string());
+			},
 		});
+		if let Some(kind) = notice {
+			self.offer_retry(ui, root, kind);
+		}
 		if done {
 			self.reading = None;
 			self.inflight.clear();
@@ -522,6 +738,9 @@ impl Bytes {
 	}
 }
 
+/// One batch of offsets and whether the match limit has been reached.
+type CountResult = io::Result<(Vec<usize>, bool)>;
+
 /// Counts pattern matches in a paged source on a worker, a
 /// [`limits::HEX_SCAN`] step at a time (each step reads the pattern's
 /// length less one byte past its end, so matches across steps count).
@@ -541,7 +760,7 @@ struct CountPaged {
 }
 
 impl Task for CountPaged {
-	type Out = (Vec<usize>, bool);
+	type Out = CountResult;
 
 	fn run(&mut self, budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
 		let span =
@@ -554,47 +773,55 @@ impl Task for CountPaged {
 }
 
 impl CountPaged {
+	/// One stride. A source that can search locally returns only offsets;
+	/// otherwise read just enough overlap to finish its last possible match.
+	fn step(&mut self, starts: Range<usize>) -> io::Result<Vec<usize>> {
+		let limit = limits::FIND_CAP - self.found;
+		if let Some(offsets) = self.source.search(&self.pattern, starts.clone(), limit)? {
+			return Ok(offsets);
+		}
+		let want = starts.len() + self.pattern.bytes.len() - 1;
+		self.buf.resize(want, 0);
+		let read = self.source.read_at(starts.start as u64, &mut self.buf)?;
+		if read < want {
+			self.len = starts.start + read;
+		}
+		Ok(self
+			.pattern
+			.offsets(&self.buf[..read])
+			.take(limit)
+			.map(|i| starts.start + i)
+			.collect())
+	}
+
 	/// One slice of the count; whether the file is done.
-	fn pass(&mut self, budget: &Budget, out: &mut Vec<<Self as Task>::Out>) -> bool {
-		let n = self.pattern.bytes.len();
-		let mut batch = Vec::new();
-		while self.at < self.len {
-			let want = (limits::HEX_SCAN + n - 1).min(self.len - self.at);
-			self.buf.resize(want, 0);
-			let read = match self.source.read_at(self.at as u64, &mut self.buf) {
-				Ok(read) => read,
+	fn pass(&mut self, budget: &Budget, out: &mut Vec<CountResult>) -> bool {
+		let overlap = self.pattern.bytes.len() - 1;
+		while self.at < self.len.saturating_sub(overlap) {
+			let end = self
+				.at
+				.saturating_add(limits::HEX_SCAN)
+				.min(self.len - overlap);
+			let batch = match self.step(self.at..end) {
+				Ok(batch) => batch,
 				Err(e) => {
-					tracing::debug!(at = self.at, error = %e, "cannot read bytes for a find");
-					break;
+					out.push(Err(e));
+					return true;
 				},
 			};
-			self.buf.truncate(read);
-			let mut from = 0;
-			while let Some(s) = self.pattern.find(&self.buf, from) {
-				if s >= limits::HEX_SCAN {
-					break;
-				}
-				batch.push(self.at + s);
-				self.found += 1;
-				if self.found >= limits::FIND_CAP {
-					out.push((batch, true));
-					return true;
-				}
-				from = s + 1;
+			self.at = end;
+			self.found += batch.len();
+			let capped = self.found >= limits::FIND_CAP;
+			if !batch.is_empty() {
+				out.push(Ok((batch, capped)));
 			}
-			self.at += limits::HEX_SCAN;
-			if read < want {
-				break;
-			}
-			if batch.len() >= 1_000 {
-				out.push((std::mem::take(&mut batch), false));
+			if capped || self.at >= self.len.saturating_sub(overlap) {
+				return true;
 			}
 			if budget.over() {
-				out.push((batch, false));
 				return false;
 			}
 		}
-		out.push((batch, false));
 		true
 	}
 }
@@ -612,7 +839,7 @@ struct Count {
 }
 
 impl Task for Count {
-	type Out = (Vec<usize>, bool);
+	type Out = CountResult;
 
 	fn run(&mut self, budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
 		let span = tracing::trace_span!("find_count", from = self.at, found = tracing::field::Empty)
@@ -632,17 +859,17 @@ impl Count {
 			self.at = s + 1;
 			self.found += 1;
 			if self.found >= limits::FIND_CAP {
-				out.push((batch, true));
+				out.push(Ok((batch, true)));
 				return true;
 			}
 			if batch.len() == 1_000 {
-				out.push((std::mem::take(&mut batch), false));
+				out.push(Ok((std::mem::take(&mut batch), false)));
 				if budget.over() {
 					return false;
 				}
 			}
 		}
-		out.push((batch, false));
+		out.push(Ok((batch, false)));
 		true
 	}
 }
@@ -729,7 +956,7 @@ pub struct HexView {
 	/// The current find pattern.
 	pattern:   Option<Pattern>,
 	/// The count running.
-	counting:  Option<Handle<(Vec<usize>, bool)>>,
+	counting:  Option<Handle<CountResult>>,
 	/// Wakes the window for the count.
 	waker:     Wake,
 	/// Focused in a focused window.
@@ -841,16 +1068,26 @@ impl HexView {
 		self.replace(ui, Bytes::Paged(Pager::new(source)), waker);
 	}
 
-	/// Whether nothing runs in the background: no count, no page read.
+	/// Whether nothing runs in the background: no count, page read or copy.
 	pub const fn settled(&self) -> bool {
 		self.counting.is_none()
 			&& match &self.bytes {
-				Bytes::Paged(pager) => pager.reading.is_none() && pager.queued.is_empty(),
+				Bytes::Paged(pager) => {
+					pager.reading.is_none() && pager.queued.is_empty() && pager.copying.is_none()
+				},
 				Bytes::Whole(_) => true,
 			}
 	}
 
-	/// Why a page could not be read, if one could not.
+	/// A hidden view isn't ticked. Never apply its pending clipboard write
+	/// when the user returns after copying something else.
+	pub(crate) fn hide(&mut self) {
+		if let Bytes::Paged(pager) = &mut self.bytes {
+			pager.copying = None;
+		}
+	}
+
+	/// Why the last page, search or copy could not be read.
 	pub fn read_error(&self) -> Option<&str> {
 		match &self.bytes {
 			Bytes::Paged(pager) => pager.error.as_deref(),
@@ -870,6 +1107,7 @@ impl HexView {
 		self.cols = Columns::for_len(bytes.len() as u64);
 		self.bytes = bytes;
 		self.waker = waker;
+		self.reset_find();
 		let len = self.len();
 		self.sel = (self.sel.0.min(len), self.sel.1.min(len));
 		self.invalidate_rows();
@@ -1047,19 +1285,21 @@ impl HexView {
 			self.focused = focused;
 			relayout = true;
 		}
-		let faded = self.find.tick(ui, now);
-		let (counted, found) = self.pull_count();
-		if counted || faded {
-			relayout = true;
-		}
 		if let Bytes::Paged(pager) = &mut self.bytes
-			&& pager.pull(&self.waker)
+			&& pager.pull(ui, root, &self.waker)
 		{
 			self.invalidate_rows();
 			if let Some(t) = self.touch.as_mut() {
 				t.invalidate();
 			}
 			relayout = true;
+		}
+		let (counted, found) = self.pull_count(ui);
+		relayout |= self.find.tick(ui, now) || counted;
+		if let Bytes::Paged(pager) = &mut self.bytes
+			&& let Some((text, inspector)) = pager.pull_copy(ui)
+		{
+			self.finish_copy(ui, text, inspector);
 		}
 		if let Some(at) = found {
 			self.reveal(ui, at, false);
@@ -1111,17 +1351,42 @@ impl HexView {
 	/// Pulls counted matches into the find bar: whether any landed, and
 	/// the match a paged find waited for (now current and selected: the
 	/// caller reveals it).
-	fn pull_count(&mut self) -> (bool, Option<usize>) {
+	fn pull_count(&mut self, ui: &mut Document) -> (bool, Option<usize>) {
 		let Some(handle) = &self.counting else {
 			return (false, None);
 		};
 		let mut any = false;
+		let mut failed = None;
 		let hits = &mut self.find.hits;
-		let done = handle.drain(|(batch, capped)| {
+		let done = handle.drain(|result| {
 			any = true;
-			hits.starts.extend_from_slice(&batch);
-			hits.capped |= capped;
+			match result {
+				Ok((batch, capped)) => {
+					if hits.starts.is_empty() {
+						hits.starts = batch;
+					} else {
+						hits.starts.extend(batch);
+					}
+					hits.capped |= capped;
+				},
+				Err(e) => failed = Some(e),
+			}
 		});
+		if let Some(e) = failed {
+			// No wrapping or completed count: earlier strides are only a
+			// prefix of the results. Drop the task so the file can settle.
+			self.reset_find();
+			if let Bytes::Paged(pager) = &mut self.bytes {
+				pager.error = Some(e.to_string());
+			}
+			stencil_kit::toast_level(
+				ui,
+				stencil_kit::ToastLevel::Error,
+				&stencil_i18n::tr!("file_toolbar.find"),
+				&read_failure(e.kind()),
+			);
+			return (true, None);
+		}
 		if done {
 			self.find.hits.done = true;
 			self.counting = None;
@@ -1342,26 +1607,37 @@ impl HexView {
 		if r.is_empty() {
 			return false;
 		}
-		let bytes: Cow<'_, [u8]> = match &self.bytes {
-			Bytes::Whole(bytes) => Cow::Borrowed(&bytes[r]),
+		self.copy_range(ui, r, false);
+		true
+	}
+
+	/// A selection or the byte under the touch inspector.
+	fn copy_range(&mut self, ui: &mut Document, range: Range<usize>, inspector: bool) {
+		let text = match &mut self.bytes {
+			Bytes::Whole(bytes) => {
+				let mut text = String::with_capacity(range.len() * 3);
+				append_hex(&mut text, &bytes[range]);
+				text
+			},
 			Bytes::Paged(pager) => {
-				let mut buf = vec![0; r.len().min(limits::HEX_COPY)];
-				let n = pager.source.read_at(r.start as u64, &mut buf).unwrap_or(0);
-				buf.truncate(n);
-				Cow::Owned(buf)
+				let Some(text) = pager.copy(range, inspector, &self.waker) else {
+					return;
+				};
+				text
 			},
 		};
-		let mut s = String::with_capacity(bytes.len() * 3);
-		for (i, b) in bytes.iter().enumerate() {
-			if i > 0 {
-				s.push(' ');
-			}
-			let _ = write!(s, "{b:02x}");
+		self.finish_copy(ui, text, inspector);
+	}
+
+	/// Give feedback only once the selected bytes have reached the clipboard.
+	fn finish_copy(&self, ui: &mut Document, text: String, inspector: bool) {
+		if inspector {
+			stencil_kit::toast(ui, &stencil_i18n::tr!("data_hex.copied"), &text);
+		} else {
+			self.frame.borrow_mut().copied = ui.now + paint::COPIED_MS;
+			ui.mark_paint(self.text_el);
 		}
-		ui.copy(s);
-		self.frame.borrow_mut().copied = ui.now + paint::COPIED_MS;
-		ui.mark_paint(self.text_el);
-		true
+		ui.copy(text);
 	}
 
 	/// Moves the head by `delta` bytes (⇧: `extend`).
@@ -1389,6 +1665,14 @@ impl HexView {
 		Some((row * ROW + i as usize + usize::from(after)).min(self.len()))
 	}
 
+	/// Forget a replaced or failed search, including its pending jump.
+	fn reset_find(&mut self) {
+		self.counting = None;
+		self.seek = None;
+		self.pattern = None;
+		self.find.hits = Hits::default();
+	}
+
 	/// The query or options changed: a new pattern, count and current match.
 	pub fn find_changed(&mut self, ui: &mut Document) {
 		if self.find.mode() == Mode::Goto {
@@ -1397,9 +1681,7 @@ impl HexView {
 				.set_goto_hint(ui, stencil_i18n::tr!("data_hex.goto"));
 			return;
 		}
-		self.find.hits = Hits::default();
-		self.counting = None;
-		self.seek = None;
+		self.reset_find();
 		let q = self.find.query(ui).to_owned();
 		let _span = tracing::trace_span!("hex_find_changed", query_len = q.len()).entered();
 		self.pattern = Pattern::parse(&q, self.find.opts.case);
@@ -1981,6 +2263,348 @@ mod tests {
 			assert_eq!(c.byte_at(f64::from(c.ascii(i)) + 0.2), Some((i, false)));
 		}
 		assert_eq!(c.byte_at(3.0), None, "over the offset");
+	}
+
+	#[cfg(native)]
+	mod paging {
+		use std::{thread, time::Duration};
+
+		use super::*;
+
+		/// No readable pages. A host query can still find two distant needles.
+		struct SearchOnly;
+
+		impl ByteSource for SearchOnly {
+			fn len(&self) -> u64 {
+				(4 * limits::HEX_SCAN + 5) as u64
+			}
+
+			fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+				Err(io::ErrorKind::Unsupported.into())
+			}
+
+			fn search(
+				&self,
+				pattern: &Pattern,
+				starts: Range<usize>,
+				_: usize,
+			) -> io::Result<Option<Vec<usize>>> {
+				let hits = [limits::HEX_SCAN - 1, 4 * limits::HEX_SCAN]
+					.into_iter()
+					.filter(|i| starts.contains(i) && pattern.find(b"MAGIC", 0).is_some())
+					.collect();
+				Ok(Some(hits))
+			}
+		}
+
+		#[test]
+		fn paged_find_uses_host_offsets_and_selects_from_the_caret() {
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(doc, Arc::new(SearchOnly), Wake::Channel(tx));
+					view.sel = (limits::HEX_SCAN, limits::HEX_SCAN);
+					view.find.show(doc, Mode::Find, false, Some("magic"));
+					view.find_changed(doc);
+					while view.counting.is_some() {
+						rx.recv_timeout(Duration::from_secs(5)).unwrap();
+						view.pull_count(doc);
+					}
+					let far = 4 * limits::HEX_SCAN;
+					assert_eq!(view.find.hits.starts, [limits::HEX_SCAN - 1, far]);
+					assert_eq!(view.selection(), far..far + 5);
+					view.find_step(doc, false);
+					assert_eq!(view.selection(), limits::HEX_SCAN - 1..limits::HEX_SCAN + 4);
+				})
+				.unwrap();
+		}
+
+		/// The selected bytes are only available away from the UI thread.
+		struct WorkerBytes(thread::ThreadId);
+
+		impl ByteSource for WorkerBytes {
+			fn len(&self) -> u64 {
+				(8 * limits::HEX_PAGE + 4) as u64
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+				if thread::current().id() == self.0 {
+					return Err(io::ErrorKind::WouldBlock.into());
+				}
+				if offset == self.len() - 4 {
+					buf.copy_from_slice(&[0, 0xa5, 0xff, 1]);
+				}
+				Ok(buf.len())
+			}
+		}
+
+		#[test]
+		fn source_without_queries_finds_a_match_across_read_boundaries() {
+			struct Local(Vec<u8>);
+			impl ByteSource for Local {
+				fn len(&self) -> u64 {
+					self.0.len() as u64
+				}
+
+				fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+					let start = offset as usize;
+					buf.copy_from_slice(&self.0[start..start + buf.len()]);
+					Ok(buf.len())
+				}
+			}
+
+			let mut bytes = vec![0; limits::HEX_SCAN - 1];
+			bytes.extend_from_slice(b"abABA");
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(doc, Arc::new(Local(bytes)), Wake::Channel(tx));
+					view.find.show(doc, Mode::Find, false, Some("aba"));
+					view.find_changed(doc);
+					while view.counting.is_some() {
+						rx.recv_timeout(Duration::from_secs(5)).unwrap();
+						view.pull_count(doc);
+					}
+					assert_eq!(view.find.hits.starts, [limits::HEX_SCAN - 1, limits::HEX_SCAN + 1]);
+				})
+				.unwrap();
+		}
+
+		fn error_notice(doc: &Document) -> NodeId {
+			doc.children(doc.body())
+				.iter()
+				.copied()
+				.find(|&n| doc.has_class(n, "toast") && doc.has_class(n, "err"))
+				.expect("visible error notice")
+		}
+
+		#[test]
+		fn failed_page_settles_until_the_reader_explicitly_retries() {
+			use std::sync::atomic::{AtomicBool, Ordering};
+			struct Offline(AtomicBool);
+
+			impl ByteSource for Offline {
+				fn len(&self) -> u64 {
+					1
+				}
+
+				fn read_at(&self, _: u64, buf: &mut [u8]) -> io::Result<usize> {
+					if self.0.load(Ordering::Relaxed) {
+						return Err(io::ErrorKind::NotConnected.into());
+					}
+					buf[0] = 0xa7;
+					Ok(1)
+				}
+			}
+
+			let mut app = app();
+			let source = Arc::new(Offline(AtomicBool::new(true)));
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(doc, source.clone(), Wake::Channel(tx));
+				})
+				.unwrap();
+			rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			frame(&mut app, 32.0);
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.layout(doc);
+					assert!(view.settled(), "a new layout must not retry a failed page");
+				})
+				.unwrap();
+			let notice = error_notice(&app.doc);
+			let retry = app
+				.doc
+				.children(notice)
+				.iter()
+				.copied()
+				.find(|&n| app.doc.has_class(n, "toast-act"))
+				.expect("retry");
+			source.0.store(false, Ordering::Relaxed);
+			app.doc.click(retry);
+			rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			frame(&mut app, 48.0);
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					assert!(view.settled());
+					assert!(view.read_error().is_none());
+					view.sel = (0, 1);
+					view.copy(doc);
+					assert_eq!(doc.copied(), Some("a7"));
+				})
+				.unwrap();
+		}
+
+		#[test]
+		fn failed_search_discards_partial_totals_and_never_wraps() {
+			struct Interrupted;
+			impl ByteSource for Interrupted {
+				fn len(&self) -> u64 {
+					(limits::HEX_SCAN + 100) as u64
+				}
+
+				fn read_at(&self, _: u64, buf: &mut [u8]) -> io::Result<usize> {
+					Ok(buf.len())
+				}
+
+				fn search(
+					&self,
+					_: &Pattern,
+					starts: Range<usize>,
+					_: usize,
+				) -> io::Result<Option<Vec<usize>>> {
+					if starts.start == 0 {
+						Ok(Some(vec![2]))
+					} else {
+						Err(io::Error::other("private host diagnostic"))
+					}
+				}
+			}
+
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(doc, Arc::new(Interrupted), Wake::Channel(tx));
+					view.sel = (20, 20);
+					view.find.show(doc, Mode::Find, false, Some("magic"));
+					view.find_changed(doc);
+					while !view.settled() {
+						rx.recv_timeout(Duration::from_secs(5)).unwrap();
+						let now = doc.now;
+						view.tick(doc, now, true);
+					}
+					let message = doc.text_content(error_notice(doc));
+					assert!(message.contains(stencil_i18n::tr!("file_toolbar.find").as_ref()));
+					assert!(!message.contains("private host diagnostic"));
+					assert!(!view.find.hits.done);
+					assert!(view.find.hits.starts.is_empty());
+					assert!(doc.text_content(view.find.nodes().count).is_empty());
+					view.find_step(doc, false);
+					assert_eq!(view.selection(), 20..20);
+				})
+				.unwrap();
+		}
+
+		#[test]
+		fn returning_to_hex_cannot_publish_an_old_clipboard_write() {
+			use stencil_code::{Kind, Mode as FileMode};
+
+			let mut doc = app().doc;
+			let body = doc.body();
+			let file = crate::FileHandle::mount(
+				&mut doc,
+				body,
+				Kind::Unsupported,
+				FileMode::Hex,
+				false,
+				Rc::new(RefCell::new(None::<stencil_code::Document>)),
+			);
+			let hex = file
+				.with_view(&mut doc, |doc, file| file.ensure_hex(doc))
+				.unwrap();
+			let (tx, rx) = flume::unbounded();
+			hex.with(&mut doc, |doc, view| {
+				view.set_source(doc, Arc::new(WorkerBytes(thread::current().id())), Wake::Channel(tx));
+				view.sel = (view.len() - 4, view.len());
+				assert!(view.copy(doc));
+			})
+			.unwrap();
+			// The worker finished but the window has not consumed its result.
+			rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			file
+				.with_view(&mut doc, |doc, file| {
+					file.set_mode(doc, None, FileMode::Card);
+					doc.copy("newer copy".into());
+					file.set_mode(doc, None, FileMode::Hex);
+				})
+				.unwrap();
+			hex.with(&mut doc, |doc, view| {
+				let now = doc.now;
+				view.tick(doc, now, true);
+				assert!(view.settled());
+			})
+			.unwrap();
+			assert_eq!(doc.copied(), Some("newer copy"));
+		}
+
+		#[test]
+		fn failed_copy_preserves_clipboard_and_reports_the_read_error() {
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					// No layout yet: only the requested copy can trigger a read.
+					view.metrics = None;
+					view.set_source(doc, Arc::new(SearchOnly), Wake::Channel(tx));
+					view.sel = (0, 2);
+					doc.copy("previous".into());
+					assert!(view.copy(doc));
+					rx.recv_timeout(Duration::from_secs(5)).unwrap();
+					let now = doc.now;
+					view.tick(doc, now, true);
+					assert_eq!(doc.copied(), Some("previous"));
+					assert!(view.read_error().is_some());
+					let message = doc.text_content(error_notice(doc));
+					assert!(message.contains(stencil_i18n::tr!("data_hex.copy").as_ref()));
+				})
+				.unwrap();
+		}
+
+		#[test]
+		fn nonresident_copy_is_async_and_keeps_the_original_selection() {
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(
+						doc,
+						Arc::new(WorkerBytes(thread::current().id())),
+						Wake::Channel(tx),
+					);
+					view.sel = (view.len(), view.len() - 4);
+					doc.copy("previous".into());
+					assert!(view.copy(doc));
+					assert_eq!(doc.copied(), Some("previous"));
+					view.sel = (0, 1);
+					while !view.settled() {
+						rx.recv_timeout(Duration::from_secs(5)).unwrap();
+						let now = doc.now;
+						view.tick(doc, now, true);
+					}
+					assert_eq!(doc.copied(), Some("00 a5 ff 01"));
+				})
+				.unwrap();
+		}
+
+		#[test]
+		fn newer_cached_copy_supersedes_an_inflight_copy() {
+			let mut app = app();
+			let (tx, rx) = flume::unbounded();
+			app.view
+				.with(&mut app.doc, |doc, view| {
+					view.set_source(
+						doc,
+						Arc::new(WorkerBytes(thread::current().id())),
+						Wake::Channel(tx),
+					);
+					while !view.settled() {
+						rx.recv_timeout(Duration::from_secs(5)).unwrap();
+						let now = doc.now;
+						view.tick(doc, now, true);
+					}
+					view.sel = (view.len() - 4, view.len());
+					assert!(view.copy(doc));
+					view.sel = (1, 2);
+					assert!(view.copy(doc));
+					assert_eq!(doc.copied(), Some("00"));
+					assert!(view.settled());
+				})
+				.unwrap();
+		}
 	}
 
 	#[test]

@@ -15,6 +15,7 @@
 //! Directory listings and file-system operations belong to the file tree
 //! (`crate::filetree`, `stencil_files`); this module owns file *contents*.
 
+mod archive;
 pub mod client;
 pub mod diff;
 #[cfg(native)]
@@ -23,13 +24,21 @@ pub mod format;
 #[cfg(native)]
 mod git;
 #[cfg(native)]
+mod hex;
+#[cfg(native)]
 pub mod hub;
 #[cfg(native)]
 mod journal;
 #[cfg(native)]
 pub(crate) mod lsp;
+#[cfg(native)]
+pub(crate) mod reader;
 #[cfg(all(test, native))]
 pub(crate) mod tests;
+#[cfg(native)]
+mod text_pages;
+#[cfg(native)]
+mod views;
 pub mod wire;
 
 /// Whether a viewer can consume the hub's decoded rope rather than the file's
@@ -45,5 +54,11 @@ pub(crate) const fn accepts_text(kind: stencil_code::Kind) -> bool {
 /// corrupt a binary that contains no NUL in its first block.
 pub(crate) fn requires_bytes(path: &std::path::Path, head: &[u8]) -> bool {
 	let head = &head[..head.len().min(stencil_editor::SNIFF_LEN)];
-	stencil_filetype::sniff_binary(head) || !accepts_text(stencil_editor::sniff(path, head))
+	if stencil_filetype::sniff_binary(head) {
+		return true;
+	}
+	// Even an entirely ASCII container (e.g. Unix ar) has byte offsets
+	// that would be invalidated by line-ending normalization.
+	let kind = stencil_editor::sniff(path, head);
+	kind == stencil_code::Kind::Archive || !accepts_text(kind)
 }

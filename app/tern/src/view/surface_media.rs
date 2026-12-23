@@ -20,10 +20,9 @@
 //! relative to its directory, on its host (or on the attached host its
 //! shell's directory is on, after `ssh`). Loading never blocks the window:
 //! - without `rev`, the file's hub says what it is ([`file::stat`]); a PDF,
-//!   video or audio file on this machine shows from disk, one on another host
-//!   is streamed to a [`LocalCopy`] first; anything else up to
-//!   [`stencil_code::limits::FULL`] is read whole and classified by its content
-//!   ([`stencil_editor::sniff`]);
+//!   video or audio file on this machine shows from disk. Remote audio and
+//!   video stream on demand. Anything else up to [`stencil_code::limits::FULL`]
+//!   is read whole and classified by its content ([`stencil_editor::sniff`]);
 //! - with `rev`, the repository holding the file's directory reads git object
 //!   `<rev>:<path in the repository>` where it runs
 //!   ([`RepoSession::read_blob`](stencil_git::repo::RepoSession::read_blob),
@@ -294,9 +293,11 @@ struct Hosted {
 	epoch:  u64,
 	/// Where the load stands.
 	load:   Load,
-	/// The local copy an external file shows from (a remote file, a git
-	/// revision), removed with it.
+	/// A Git revision presented to a player via a temporary file.
 	copy:   Option<LocalCopy>,
+	/// A live remote player must reopen its stream when its link is replaced.
+	#[cfg(native)]
+	stream: Option<Arc<crate::files::reader::Reader>>,
 	/// The repository a `rev` was read from (its model's siblings are).
 	root:   Option<Place>,
 	/// Sibling files asked of that repository: ticket and asked path.
@@ -524,6 +525,8 @@ fn add(app: &mut Tern, pane: u64, key: SurfaceId, node: String, el: NodeId, aske
 		epoch: 0,
 		load: Load::Done,
 		copy: None,
+		#[cfg(native)]
+		stream: None,
 		root: None,
 		assets: Vec::new(),
 		shot: None,
@@ -644,6 +647,10 @@ fn load(app: &mut Tern, at: usize) {
 	let h = &mut surface_media.hosted[at];
 	h.epoch += 1;
 	h.copy = None;
+	#[cfg(native)]
+	{
+		h.stream = None;
+	}
 	h.root = None;
 	h.assets.clear();
 	h.shot = None;
@@ -756,6 +763,14 @@ fn find(app: &Tern, id: u64) -> Option<usize> {
 
 /// Shows `media` in viewer `id`.
 fn show(app: &mut Tern, id: u64, media: Media<'_>) {
+	present(app, id, |ui, view, name, waker| view.show(ui, media, name, waker));
+}
+
+fn present(
+	app: &mut Tern,
+	id: u64,
+	draw: impl FnOnce(&mut Document, &mut MediaView, &str, &stencil_thread::Wake),
+) {
 	let waker = app.service_wake(Capability::Files);
 	let Tern { ui, surface_media, .. } = app;
 	let Some(h) = surface_media.hosted.iter_mut().find(|h| h.id == id) else {
@@ -764,7 +779,7 @@ fn show(app: &mut Tern, id: u64, media: Media<'_>) {
 	h.load = Load::Done;
 	let name = h.label();
 	h.view.with(ui, |ui, view| {
-		view.show(ui, media, &name, &waker);
+		draw(ui, view, &name, &waker);
 		toolbar(ui, h.view.root(), Some((&h.asked, h.file.as_ref(), view.picture().is_some())));
 	});
 }
@@ -813,9 +828,7 @@ fn card(app: &mut Tern, id: u64, icon: Icon, title: &str, detail: &str) {
 	show(app, id, Media::Card { icon: icon.any(), title, detail });
 }
 
-/// The hub said what viewer `id`'s file is (for load `epoch`): an external
-/// file shows from disk or streams to a local copy, anything else small
-/// enough is read whole.
+/// The hub said what viewer `id`'s file is (for load `epoch`).
 fn stated(app: &mut Tern, id: u64, epoch: u64, stat: Result<wire::Stat, wire::Error>) {
 	let Some(at) = find(app, id) else {
 		return;
@@ -857,20 +870,30 @@ fn inspect(app: &mut Tern, id: u64, file: &FileRef) {
 			Ok(read) => read,
 			Err(err) => return unread(app, id, &err),
 		};
-		let kind = stencil_editor::sniff(&target.path, &head);
+		let source = ReadFrom::here(target.host, false);
+		let kind = source.sniff(&target.path, &head);
 		if from_disk(kind) {
 			if drop_snaps(app, |s| s.id == id) {
 				return;
 			}
-			match ReadFrom::here(target.host, false) {
+			match source {
 				ReadFrom::Disk => show(app, id, Media::on_disk(kind, &target.path)),
-				ReadFrom::Nowhere => not_in_browser(app, id),
-				ReadFrom::Copy => {
-					file::stream_copy(app, owner, &target, head, size, move |app, copy| match copy {
-						Ok(copy) => copied(app, id, kind, copy),
-						Err(err) => unread(app, id, &err),
-					})
+				#[cfg(native)]
+				ReadFrom::Remote => {
+					let Some(at) = find(app, id) else {
+						return;
+					};
+					let reader = match app.files.remote_reader(&target, size, head.into()) {
+						Ok(reader) => reader,
+						Err(error) => return unread(app, id, &error),
+					};
+					app.surface_media.hosted[at].stream = Some(Arc::clone(&reader));
+					let source: Arc<dyn stencil_av::StreamSource> = reader;
+					present(app, id, |ui, view, name, waker| {
+						view.show_stream(ui, kind, &source, name, waker)
+					});
 				},
+				_ => not_in_browser(app, id),
 			}
 		} else if size > FULL {
 			if !drop_snaps(app, |s| s.id == id) {
@@ -1003,7 +1026,7 @@ fn show_bytes(app: &mut Tern, id: u64, bytes: &Arc<[u8]>) {
 			not_in_browser(app, id);
 			return;
 		},
-		ReadFrom::Copy => {},
+		ReadFrom::Copy | ReadFrom::Remote => {},
 	}
 	let name = file
 		.path
@@ -1128,6 +1151,12 @@ fn arrived(app: &mut Tern, id: u64, blob: Blob) {
 pub fn poll(app: &mut Tern) {
 	for (pane, named) in app.session.out.take_named_media() {
 		snap(app, pane, named);
+	}
+	#[cfg(native)]
+	for hosted in &mut app.surface_media.hosted {
+		if hosted.stream.as_ref().is_some_and(|s| s.stale()) {
+			hosted.load = Load::Down;
+		}
 	}
 	let waiting: Vec<(u64, Load, bool)> = app
 		.surface_media

@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package tern.files;
+
+// No member: list this container. Otherwise read just this normalized name.
+// Never log this message: the password can unlock either headers or a member.
+message ArchiveRequest {
+  optional string member = 1;
+  optional string password = 2;
+}
+
+message ArchiveResponse {
+  oneof result {
+    ArchiveListing listing = 1;
+    bytes content = 2;
+    // False for the initial prompt, true when a password failed.
+    bool wrong_password = 3;
+  }
+}
+
+message ArchiveListing {
+  string format = 1;
+  // Length-delimited ArchiveEntry messages. Decode incrementally, stopping
+  // before an untrusted entry count can allocate an unbounded message list.
+  bytes entries = 2;
+}
+
+message ArchiveEntry {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_FILE = 1;
+    KIND_DIRECTORY = 2;
+    KIND_SYMLINK = 3;
+  }
+  string path = 1;
+  Kind kind = 2;
+  uint64 size = 3;
+  optional uint64 compressed = 4;
+  string method = 5;
+  bool encrypted = 6;
+  optional string link_target = 7;
+}

@@ -1,6 +1,6 @@
 //! [`VideoView`]: the native GPU video player (`Mode::Video`).
 //!
-//! Opens video streams off the UI thread via `stencil_code::work`, presents
+//! Opens video streams off the UI thread, presents
 //! zero-copy `IOSurface` frames on macOS (`add_external_image`) or in-place
 //! updated premultiplied RGBA8 textures (`update_image`) with zero per-frame
 //! DOM relayout. The picture fills the view; its transport floats over its
@@ -21,11 +21,8 @@ use std::{
 	sync::Arc,
 };
 
-use stencil_av::{MediaSource, VideoFrame, VideoInfo, VideoPlayer};
-use stencil_code::{
-	MenuContext,
-	work::{self, Budget, Handle, Task},
-};
+use stencil_av::{MediaSource, StreamSource, VideoFrame, VideoInfo, VideoPlayer};
+use stencil_code::MenuContext;
 use stencil_color::Rgba;
 use stencil_icons::Icon;
 use stencil_kit::{decorative_icon, toast};
@@ -39,8 +36,9 @@ use stencil_ui::{
 };
 
 use super::{
-	VolumeBarPainted, VolumeBarState, format_fps, format_rate, format_time_pair, format_timecode,
-	fraction_x, is_secondary_click, media_extension, next_rate, set_button_icon, set_vol_drag,
+	MediaJob, PlaybackLease, VolumeBarPainted, VolumeBarState, format_fps, format_rate,
+	format_time_pair, format_timecode, fraction_x, is_secondary_click, media_extension, next_rate,
+	set_button_icon, set_vol_drag,
 };
 use crate::{EditorAction, EditorPolicy, host::with_state};
 
@@ -55,6 +53,7 @@ enum VideoSourceKey {
 	None,
 	Path(PathBuf),
 	Bytes(Arc<[u8]>),
+	Stream(Arc<dyn StreamSource>),
 }
 
 impl VideoSourceKey {
@@ -63,6 +62,7 @@ impl VideoSourceKey {
 		match (self, other) {
 			(Self::Path(a), Self::Path(b)) => a == b,
 			(Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
+			(Self::Stream(a), Self::Stream(b)) => Arc::ptr_eq(a, b),
 			_ => false,
 		}
 	}
@@ -77,28 +77,6 @@ pub struct Handoff {
 	source:  MediaSource,
 	at:      f64,
 	playing: bool,
-}
-
-/// Background worker task opening [`VideoPlayer`].
-struct OpenVideoTask {
-	source:   MediaSource,
-	headless: bool,
-	wake:     Wake,
-	done:     bool,
-}
-
-impl Task for OpenVideoTask {
-	type Out = Result<VideoPlayer, String>;
-
-	fn run(&mut self, _budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
-		if !self.done {
-			self.done = true;
-			let res = VideoPlayer::open(self.source.clone(), self.headless, Some(self.wake.clone()))
-				.map_err(|err| err.to_string());
-			out.push(res);
-		}
-		true
-	}
 }
 
 /// A video frame in a document. Remove its key when no painter needs it.
@@ -366,7 +344,8 @@ pub struct VideoView {
 	waker:          Wake,
 	headless:       bool,
 	source_key:     VideoSourceKey,
-	opening:        Option<Handle<Result<VideoPlayer, String>>>,
+	opening:        Option<MediaJob<VideoPlayer>>,
+	lease:          Option<Arc<stencil_av::PlaybackScope>>,
 	player:         Option<VideoPlayer>,
 	info:           Option<VideoInfo>,
 	error:          Option<String>,
@@ -551,6 +530,7 @@ impl VideoView {
 			headless: false,
 			source_key: VideoSourceKey::None,
 			opening: None,
+			lease: None,
 			player: None,
 			info: None,
 			error: None,
@@ -634,9 +614,21 @@ impl VideoView {
 		self.open_source(doc, MediaSource::bytes(Arc::clone(bytes), ext));
 	}
 
+	/// Opens a range-readable movie, retaining the original source across
+	/// handoffs. Showing the same source again does not restart playback.
+	pub fn show_stream(&mut self, doc: &mut Document, source: &Arc<dyn StreamSource>, name: &str) {
+		if let VideoSourceKey::Stream(prev) = &self.source_key
+			&& Arc::ptr_eq(prev, source)
+		{
+			return;
+		}
+		self.source_key = VideoSourceKey::Stream(source.clone());
+		self.open_source(doc, MediaSource::stream(source.clone(), media_extension(name)));
+	}
+
 	/// Starts background opening of `source` after releasing any previous
 	/// player and GPU texture.
-	fn open_source(&mut self, doc: &mut Document, source: MediaSource) {
+	fn open_source(&mut self, doc: &mut Document, mut source: MediaSource) {
 		self.clear_active(doc);
 		self.source = Some(source.clone());
 		self.pending = None;
@@ -661,28 +653,18 @@ impl VideoView {
 
 		let wake = self.waker.clone();
 		let headless = self.headless;
-		self.opening = Some(work::spawn(
-			OpenVideoTask { source, headless, wake: wake.clone(), done: false },
-			wake,
-		));
+		self.lease = PlaybackLease::bind(&mut source);
+		self.opening = Some(MediaJob::spawn(&self.waker, self.lease.is_some(), move || {
+			VideoPlayer::open(source, headless, Some(wake)).map_err(|e| e.to_string())
+		}));
 	}
 
 	/// Polls background open completion, uploads newly decoded frames with zero
 	/// relayout, and syncs transport HUD state. Returns `true` while loading,
 	/// awaiting frame 0, or playing.
 	pub fn tick(&mut self, doc: &mut Document, _now: f64) -> bool {
-		let mut open_result = None;
-		if let Some(handle) = &self.opening {
-			let done = handle.drain(|res| open_result = Some(res));
-			if open_result.is_some() || done {
-				self.opening = None;
-			} else {
-				#[cfg(wasm)]
-				work::drive(doc);
-			}
-		}
-
-		if let Some(res) = open_result {
+		if let Some(res) = self.opening.as_ref().and_then(|job| job.poll(doc)) {
+			self.opening = None;
 			self.apply_open_result(doc, res);
 		}
 
@@ -834,6 +816,7 @@ impl VideoView {
 
 	/// Drops the active player, open task, and GPU texture.
 	fn clear_active(&mut self, doc: &mut Document) {
+		self.lease = None;
 		self.opening = None;
 		self.player = None;
 		self.last_frame_seq = 0;

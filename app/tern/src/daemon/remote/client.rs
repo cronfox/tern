@@ -995,6 +995,14 @@ impl Transport for Remote {
 		Some(super::origin::Origins::route(&self.tunnels, forward, wake))
 	}
 
+	fn media_url(
+		&self,
+		path: &str,
+		wake: &dyn Fn() -> stencil_thread::Wake,
+	) -> io::Result<super::MediaUrl> {
+		super::origin::Origins::media_url(&self.tunnels, path, wake)
+	}
+
 	fn page_asks(&self) -> Vec<super::FileAsk> {
 		self.tunnels.origins().asks()
 	}
@@ -1470,6 +1478,7 @@ impl Link {
 			.await
 		{
 			Ok((session, welcome, timing)) => {
+				self.tunnels.origins().set_connected(true);
 				let _ = first.send(Ok(welcome));
 				timing.log("remote client connected");
 				session
@@ -1480,10 +1489,11 @@ impl Link {
 			},
 		};
 		loop {
-			let lost = match self
+			let pumped = self
 				.pump(&dialer, &mut session, &shared, &mut requests, &mut retry)
-				.await
-			{
+				.await;
+			self.tunnels.origins().set_connected(false);
+			let lost = match pumped {
 				Pumped::Lost(why) => {
 					tracing::warn!("remote connection lost");
 					session.ended(&why);
@@ -1876,6 +1886,7 @@ impl Link {
 					if state.focused() {
 						state.claim_sizes();
 					}
+					self.tunnels.origins().set_connected(true);
 					state.reconnected();
 					timing.log("remote client reconnected");
 					state.push(Update::Link(LinkState::Connected));
@@ -2747,6 +2758,42 @@ mod tests {
 			}
 		}
 		sent
+	}
+
+	#[test]
+	fn queued_view_reads_never_cross_a_reconnect() {
+		use crate::files::wire::Request as FileRequest;
+
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let (retry, _) = mpsc::unbounded_channel();
+		let shared = Arc::new(Shared::new(Remote {
+			tx,
+			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
+			rtt: Arc::new(AtomicU64::new(0)),
+			retry,
+			tunnels: Arc::default(),
+		}));
+		shared.welcomed(0, wire::VERSION, None);
+		let client = Client::from_shared(Arc::clone(&shared));
+		let read = |id| FileRequest::Bytes { id, path: "clip.mp4".into(), offset: 42, len: 4 };
+		let old = client.view_generation();
+		client.file_for_view(read(1), old);
+		shared.end_pending("connection lost");
+		shared.welcomed(0, wire::VERSION, None);
+		client.file_for_view(read(2), old);
+		client.file_for_view(read(3), client.view_generation());
+
+		let weak = Arc::downgrade(&shared);
+		let mut written = Vec::new();
+		while let Ok(outgoing) = rx.try_recv() {
+			if let Some(frame) = outgoing.current(&weak)
+				&& let Ok(Request::File(FileRequest::Bytes { id, .. })) =
+					Request::decode(Bytes::from(frame))
+			{
+				written.push(id);
+			}
+		}
+		assert_eq!(written, [3]);
 	}
 
 	/// Git requests still queued on the link when it drops never reach the

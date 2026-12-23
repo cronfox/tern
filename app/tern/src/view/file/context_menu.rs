@@ -319,7 +319,11 @@ pub(super) fn block_items(app: &Tern, id: u64) -> Vec<MenuItem> {
 		return Vec::new();
 	};
 	let (file, preview) = (&block.file, block.preview);
-	let save = vec![item(Command::Save), item(Command::SaveAs)];
+	let save = if app.files.paged(id) {
+		Vec::new()
+	} else {
+		vec![item(Command::Save), item(Command::SaveAs)]
+	};
 	let own = if file.is_note() {
 		Vec::new()
 	} else {
@@ -366,6 +370,17 @@ fn file_rows(app: &Tern, id: u64, file: &FileRef, send: bool) -> Vec<MenuItem> {
 		])
 		.lead(Icon::Copy),
 	];
+	if app
+		.files
+		.doc_of_block(id)
+		.is_some_and(Doc::can_load_for_edit)
+	{
+		items.push(
+			MenuItem::new(stencil_i18n::tr!("git.palette.edit_file"))
+				.lead(Icon::Pen)
+				.on_click(move |doc| crate::view::defer(doc, move |app| load_for_edit(app, id))),
+		);
+	}
 	if local {
 		items.push(action_item(
 			id,

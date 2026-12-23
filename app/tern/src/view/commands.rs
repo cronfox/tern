@@ -1635,7 +1635,8 @@ impl Command {
 	/// Whether the command can run now (the palette lists only those): file
 	/// commands need a focused file block that can do them.
 	pub fn available(self, app: &Tern) -> bool {
-		let file = super::file::focused(app)
+		let focused = super::file::focused(app);
+		let file = focused
 			.and_then(|id| app.session.pane(id))
 			.and_then(|p| p.file());
 		if super::draft::value_focused(app) {
@@ -1649,6 +1650,19 @@ impl Command {
 		}
 		match self {
 			Self::BroadcastInput => super::broadcast::available(app),
+			Self::Save
+			| Self::SaveAs
+			| Self::Revert
+			| Self::ReopenWithEncoding
+			| Self::FormatDocument
+			| Self::FormatSelection
+			| Self::LineEndings
+			| Self::InsertSnippet
+			| Self::ToggleWrap
+				if focused.is_some_and(|id| app.files.paged(id)) =>
+			{
+				false
+			},
 			Self::Save | Self::SaveAs | Self::Revert => {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},

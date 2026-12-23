@@ -9,7 +9,6 @@
 
 use std::{
 	ffi::c_void,
-	path::{Path, PathBuf},
 	ptr::{self, NonNull},
 	sync::Arc,
 	thread::JoinHandle,
@@ -49,12 +48,15 @@ use stencil_image::Bitmap;
 use stencil_thread::{Builder, Qos, Wake};
 
 use super::{
-	TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
+	PlaybackInput, TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, notify_wake,
+	playback_input,
 };
 use crate::{AvError, MediaSource, Result};
 
 #[link(name = "AVFoundation", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+	static AVURLAssetReferenceRestrictionsKey: &'static NSString;
+}
 
 unsafe extern "C" {
 	fn CMFormatDescriptionGetMediaSubType(desc: *const c_void) -> u32;
@@ -169,7 +171,8 @@ impl AppleVideoBackend {
 		headless: bool,
 		wake: Option<Wake>,
 	) -> Result<(Self, Option<TempMediaFile>)> {
-		let (path, temp_file) = materialize_path(source)?;
+		let (path, temp_file) = playback_input(source)?;
+		let local = matches!(path, PlaybackInput::File(_));
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
@@ -181,7 +184,7 @@ impl AppleVideoBackend {
 
 		match init_rx.recv() {
 			Ok(Ok(shared)) => {
-				Ok((Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }, temp_file))
+				Ok((Self { shared, cmd_tx, worker: Mutex::new(local.then_some(worker)) }, temp_file))
 			},
 			Ok(Err(err)) => {
 				let _ = worker.join();
@@ -290,23 +293,30 @@ impl VideoBackend for AppleVideoBackend {
 /// Dedicated thread owning the `AVPlayer`, `AVPlayerItem`, and
 /// `AVPlayerItemVideoOutput`.
 fn run_worker(
-	path: PathBuf,
+	path: PlaybackInput,
 	headless: bool,
 	wake: Option<Wake>,
 	init_tx: flume::Sender<Result<Arc<Mutex<SharedState>>>>,
 	cmd_rx: flume::Receiver<Cmd>,
 ) {
-	if headless {
+	let streaming = matches!(path, PlaybackInput::Http { .. });
+	// AVAssetReader is intended for local media. For HTTP the player
+	// handles network buffering, muted when running headless.
+	if headless && matches!(path, PlaybackInput::File(_)) {
 		run_reader_worker(&path, true, wake, init_tx, cmd_rx);
 		return;
 	}
 
-	let setup = autoreleasepool(|_| setup_av_player(&path, false));
+	let setup = autoreleasepool(|_| setup_av_player(&path, headless));
 	let mut ctx = match setup {
 		Ok(ctx) => ctx,
 		Err(err) => {
+			if path.check_active().is_err() {
+				let _ = init_tx.send(Err(err));
+				return;
+			}
 			tracing::debug!(%err, "AVPlayer open failed; falling back to AVAssetReader");
-			run_reader_worker(&path, false, wake, init_tx, cmd_rx);
+			run_reader_worker(&path, headless, wake, init_tx, cmd_rx);
 			return;
 		},
 	};
@@ -338,12 +348,18 @@ fn run_worker(
 	let mut playing = false;
 	let mut desired_rate = 1.0f32;
 	let mut looping = false;
-	// After a seek or frame step while paused, poll briefly for VideoToolbox's
-	// async frame.
+	// Local seeks settle quickly. For HTTP, keep polling until the
+	// requested frame arrives, another action supersedes it or the item
+	// fails. A frame step uses the item's time rather than a fixed target.
 	let mut pending_settle_until: Option<Instant> = None;
+	enum PendingFrame {
+		Seek(f64),
+		Step,
+	}
+	let mut pending_remote_seek = None;
 
-	loop {
-		let cmd = if playing {
+	while !cmd_rx.is_disconnected() && path.check_active().is_ok() {
+		let cmd = if playing || pending_remote_seek.is_some() {
 			match cmd_rx.recv_timeout(frame_poll) {
 				Ok(cmd) => Some(cmd),
 				Err(flume::RecvTimeoutError::Timeout) => None,
@@ -382,6 +398,7 @@ fn run_worker(
 							ctx.seek_exact(0.0);
 						}
 						ctx.set_rate(desired_rate);
+						pending_remote_seek = None;
 						playing = true;
 						{
 							let mut s = shared.lock();
@@ -401,8 +418,19 @@ fn run_worker(
 							.info
 							.duration_secs
 							.map_or_else(|| secs.max(0.0), |dur| secs.clamp(0.0, dur));
+						let target = if streaming {
+							ctx.info
+								.duration_secs
+								.map_or(target, |dur| target.min((dur - 0.001).max(0.0)))
+						} else {
+							target
+						};
 						ctx.seek_exact(target);
-						pending_settle_until = Some(Instant::now() + Duration::from_millis(400));
+						if streaming {
+							pending_remote_seek = Some(PendingFrame::Seek(target));
+						} else {
+							pending_settle_until = Some(Instant::now() + Duration::from_millis(400));
+						}
 						{
 							let mut s = shared.lock();
 							s.position_secs = target;
@@ -410,6 +438,7 @@ fn run_worker(
 						}
 						// Grab frame immediately if already available.
 						if let Some(buf) = ctx.poll_pixel_buffer(Some(target)) {
+							pending_remote_seek = None;
 							publish_frame(&shared, buf, wake.as_ref());
 						} else {
 							notify_wake(wake.as_ref());
@@ -422,8 +451,13 @@ fn run_worker(
 							shared.lock().playing = false;
 						}
 						ctx.step_frame(delta, ctx.info.fps);
-						pending_settle_until = Some(Instant::now() + Duration::from_millis(400));
+						if streaming {
+							pending_remote_seek = Some(PendingFrame::Step);
+						} else {
+							pending_settle_until = Some(Instant::now() + Duration::from_millis(400));
+						}
 						if let Some(buf) = ctx.poll_pixel_buffer(None) {
+							pending_remote_seek = None;
 							publish_frame(&shared, buf, wake.as_ref());
 						} else {
 							shared.lock().position_secs = ctx.current_time_secs();
@@ -465,8 +499,26 @@ fn run_worker(
 
 			// Poll current position & new video frame.
 			let cur_time = ctx.current_time_secs();
-			if let Some(buf) = ctx.poll_pixel_buffer(None) {
+			let target = match pending_remote_seek {
+				Some(PendingFrame::Seek(at)) => Some(at),
+				Some(PendingFrame::Step) | None => None,
+			};
+			let frame = ctx.poll_pixel_buffer(target).or_else(|| {
+				// A seek within the already displayed frame need not set
+				// hasNewPixelBufferForItemTime even when it has completed.
+				let at = target.filter(|at| (*at - cur_time).abs() < 0.001)?;
+				ctx.copy_pixel_buffer_at(cm_from_seconds(at))
+			});
+			if let Some(buf) = frame {
+				pending_remote_seek = None;
 				publish_frame(&shared, buf, wake.as_ref());
+			} else if pending_remote_seek.is_some() {
+				// SAFETY: ctx retains its AVPlayerItem for the lifetime of this
+				// loop.
+				let status: isize = unsafe { msg_send![&*ctx.item, status] };
+				if status == ITEM_STATUS_FAILED {
+					pending_remote_seek = None;
+				}
 			} else if playing {
 				shared.lock().position_secs = cur_time;
 			}
@@ -662,21 +714,42 @@ impl AvPlayerContext {
 	}
 }
 
+/// Both Apple readers must honor the URL scheme and prohibit external
+/// references (for example a QuickTime reference movie).
+fn open_asset(input: &PlaybackInput) -> Result<Retained<AnyObject>> {
+	input.check_active()?;
+	let (url, options) = match input {
+		PlaybackInput::File(path) => {
+			(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())), None)
+		},
+		PlaybackInput::Http { url, .. } => {
+			let url = NSURL::URLWithString(&NSString::from_str(&url.address))
+				.ok_or_else(|| AvError::Backend("invalid private playback URL".into()))?;
+			let dict = AnyClass::get(c"NSDictionary")
+				.ok_or_else(|| AvError::Backend("NSDictionary class unavailable".into()))?;
+			let forbid_all = NSNumber::new_u32(0xffff); // AVAssetReferenceRestrictionForbidAll
+			// SAFETY: the key is a static AVFoundation NSString and the
+			// NSNumber is retained for the duration of the dictionary call.
+			let options: Retained<AnyObject> = unsafe {
+				msg_send![dict, dictionaryWithObject: &*forbid_all, forKey: AVURLAssetReferenceRestrictionsKey]
+			};
+			(url, Some(options))
+		},
+	};
+	let asset_cls = AnyClass::get(c"AVURLAsset")
+		.ok_or_else(|| AvError::Backend("AVURLAsset class unavailable".to_string()))?;
+	// SAFETY: AVURLAsset accepts a valid NSURL and nullable NSDictionary.
+	let asset: Option<Retained<AnyObject>> =
+		unsafe { msg_send![asset_cls, URLAssetWithURL: &*url, options: options.as_deref()] };
+	asset.ok_or_else(|| AvError::Backend("AVURLAsset returned nil".into()))
+}
+
 /// Initializes `AVURLAsset`, `AVPlayerItem`, `AVPlayerItemVideoOutput`, and
 /// `AVPlayer`, waits for readiness, reads track metadata, and captures the
 /// initial poster frame.
-fn setup_av_player(path: &Path, headless: bool) -> Result<AvPlayerContext> {
-	let path_str = path.to_string_lossy();
-	let ns_path = NSString::from_str(&path_str);
-	let url = NSURL::fileURLWithPath(&ns_path);
-
-	let asset_cls = AnyClass::get(c"AVURLAsset")
-		.ok_or_else(|| AvError::Backend("AVURLAsset class unavailable".to_string()))?;
-	// SAFETY: `URLAssetWithURL:options:` accepts an `NSURL` and nullable options
-	// dictionary.
-	let asset: Option<Retained<AnyObject>> =
-		unsafe { msg_send![asset_cls, URLAssetWithURL: &*url, options: ptr::null::<AnyObject>()] };
-	let asset = asset.ok_or_else(|| AvError::Backend("AVURLAsset returned nil".to_string()))?;
+fn setup_av_player(path: &PlaybackInput, headless: bool) -> Result<AvPlayerContext> {
+	let asset = open_asset(path)?;
+	let streaming = matches!(path, PlaybackInput::Http { .. });
 
 	let item_cls = AnyClass::get(c"AVPlayerItem")
 		.ok_or_else(|| AvError::Backend("AVPlayerItem class unavailable".to_string()))?;
@@ -684,6 +757,10 @@ fn setup_av_player(path: &Path, headless: bool) -> Result<AvPlayerContext> {
 	let item: Option<Retained<AnyObject>> =
 		unsafe { msg_send![item_cls, playerItemWithAsset: &*asset] };
 	let item = item.ok_or_else(|| AvError::Backend("AVPlayerItem returned nil".to_string()))?;
+	if streaming {
+		// SAFETY: preferredForwardBufferDuration takes an NSTimeInterval (f64).
+		let () = unsafe { msg_send![&*item, setPreferredForwardBufferDuration: 2.0f64] };
+	}
 
 	// Build CoreVideo pixel buffer attributes: 32BGRA + IOSurface + Metal
 	// compatibility.
@@ -715,8 +792,9 @@ fn setup_av_player(path: &Path, headless: bool) -> Result<AvPlayerContext> {
 	}
 
 	// Wait briefly for AVPlayerItem to transition out of `Unknown`.
-	let deadline = Instant::now() + Duration::from_millis(2000);
+	let deadline = Instant::now() + Duration::from_secs(if streaming { 15 } else { 2 });
 	loop {
+		path.check_active()?;
 		// SAFETY: reading `status` property on `AVPlayerItem`.
 		let status: isize = unsafe { msg_send![&*item, status] };
 		if status == ITEM_STATUS_READY {
@@ -805,10 +883,11 @@ fn setup_av_player(path: &Path, headless: bool) -> Result<AvPlayerContext> {
 	// Trigger frame 0 decode so the poster frame is immediately ready even while
 	// paused.
 	ctx.seek_exact(0.0);
-	let frame_deadline = Instant::now() + Duration::from_millis(400);
+	let frame_deadline = Instant::now() + Duration::from_millis(if streaming { 5000 } else { 400 });
 	// SAFETY: `kCMTimeZero` is a CoreMedia constant.
 	let zero = unsafe { kCMTimeZero };
 	while Instant::now() < frame_deadline {
+		path.check_active()?;
 		if let Some(buf) = ctx
 			.poll_pixel_buffer(Some(0.0))
 			.or_else(|| ctx.copy_pixel_buffer_at(zero))
@@ -823,6 +902,10 @@ fn setup_av_player(path: &Path, headless: bool) -> Result<AvPlayerContext> {
 		std::thread::sleep(Duration::from_millis(10));
 	}
 
+	if streaming && ctx.initial_buf.is_none() {
+		ctx.teardown();
+		return Err(AvError::Backend("timed out waiting for video frame".into()));
+	}
 	Ok(ctx)
 }
 
@@ -880,18 +963,8 @@ struct AvReaderContext {
 }
 
 impl AvReaderContext {
-	fn open(path: &Path) -> Result<Self> {
-		let path_str = path.to_string_lossy();
-		let ns_path = NSString::from_str(&path_str);
-		let url = NSURL::fileURLWithPath(&ns_path);
-
-		let asset_cls = AnyClass::get(c"AVURLAsset")
-			.ok_or_else(|| AvError::Backend("AVURLAsset class unavailable".to_string()))?;
-		// SAFETY: `URLAssetWithURL:options:` accepts an `NSURL` and nullable
-		// options dictionary.
-		let asset: Option<Retained<AnyObject>> =
-			unsafe { msg_send![asset_cls, URLAssetWithURL: &*url, options: ptr::null::<AnyObject>()] };
-		let asset = asset.ok_or_else(|| AvError::Backend("AVURLAsset returned nil".to_string()))?;
+	fn open(path: &PlaybackInput) -> Result<Self> {
+		let asset = open_asset(path)?;
 
 		let video_type = NSString::from_str("vide");
 		// SAFETY: `tracksWithMediaType:` returns an `NSArray<AVAssetTrack *>`.
@@ -1066,7 +1139,7 @@ impl AvReaderContext {
 /// Worker loop driven by `AVAssetReader` (used in headless mode and whenever
 /// `AVPlayer` cannot run without an active main `CFRunLoop`).
 fn run_reader_worker(
-	path: &Path,
+	path: &PlaybackInput,
 	headless: bool,
 	wake: Option<Wake>,
 	init_tx: flume::Sender<Result<Arc<Mutex<SharedState>>>>,
@@ -1111,7 +1184,7 @@ fn run_reader_worker(
 	let mut wall_origin = Instant::now();
 	let mut pending_cmd: Option<Cmd> = None;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if let Some(c) = pending_cmd.take() {
 			Some(c)
 		} else if playing {

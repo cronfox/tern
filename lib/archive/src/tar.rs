@@ -3,10 +3,14 @@
 //! Handles plain `.tar` slices zero-copy and decompressed tar streams from
 //! `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.tar.Z`, and `.deb`.
 
-use std::borrow::Cow;
+use std::{
+	borrow::Cow,
+	io::{Read, Seek},
+};
 
 use crate::{
 	Entry, EntryKind, Error, Limits, Method, normalize_path,
+	seek::{self, Output, Reader, Source},
 	util::{check_entry_count, check_entry_size, check_total_size},
 };
 
@@ -67,8 +71,16 @@ pub fn sniff(bytes: &[u8]) -> bool {
 impl<'a> TarArchive<'a> {
 	/// Parses a tar archive from `data`, enforcing `limits`.
 	pub(crate) fn open(data: Cow<'a, [u8]>, limits: Limits) -> Result<(Self, Vec<Entry>), Error> {
-		let bytes = data.as_ref();
+		let (records, entries) = Self::index(&mut data.as_ref(), limits)?;
+		Ok((Self { data, records }, entries))
+	}
+
+	fn index(
+		bytes: &mut impl Source,
+		limits: Limits,
+	) -> Result<(Vec<TarRecord>, Vec<Entry>), Error> {
 		let mut offset = 0usize;
+		let mut metadata_bytes = 0usize;
 		let mut entries = Vec::new();
 		let mut records: Vec<TarRecord> = Vec::new();
 		let mut total_size = 0u64;
@@ -78,8 +90,8 @@ impl<'a> TarArchive<'a> {
 		let mut next_pax: Option<PaxAttrs> = None;
 		let mut saw_header = false;
 
-		while offset + BLOCK_SIZE <= bytes.len() {
-			let header = &bytes[offset..offset + BLOCK_SIZE];
+		while bytes.len().saturating_sub(offset) >= BLOCK_SIZE {
+			let header = bytes.at(offset, BLOCK_SIZE)?;
 			offset += BLOCK_SIZE;
 
 			if header.iter().all(|&b| b == 0) {
@@ -105,9 +117,7 @@ impl<'a> TarArchive<'a> {
 					}
 					let len = usize::try_from(header_size)
 						.map_err(|_| Error::Malformed("tar long metadata too large".into()))?;
-					let payload = bytes
-						.get(offset..offset.checked_add(len).ok_or_else(truncated)?)
-						.ok_or_else(truncated)?;
+					let payload = bytes.at(offset, len)?;
 					let trimmed = strip_trailing_nul(payload);
 					let text = String::from_utf8_lossy(trimmed).into_owned();
 					if typeflag == b'L' {
@@ -126,9 +136,7 @@ impl<'a> TarArchive<'a> {
 					}
 					let len = usize::try_from(header_size)
 						.map_err(|_| Error::Malformed("tar PAX header too large".into()))?;
-					let payload = bytes
-						.get(offset..offset.checked_add(len).ok_or_else(truncated)?)
-						.ok_or_else(truncated)?;
+					let payload = bytes.at(offset, len)?;
 					if typeflag == b'g' {
 						parse_pax_records(payload, &mut global_pax)?;
 					} else {
@@ -218,6 +226,14 @@ impl<'a> TarArchive<'a> {
 				_ => continue,
 			};
 
+			// A global PAX path or link can be repeated without repeating its
+			// bytes in the archive. Bound the expanded index as well.
+			metadata_bytes = metadata_bytes
+				.saturating_add(path.len())
+				.saturating_add(link_target.as_ref().map_or(0, String::len));
+			if metadata_bytes > seek::MAX_INDEX {
+				return Err(seek::too_large());
+			}
 			check_entry_count(entries.len() + 1, limits)?;
 			total_size = total_size.saturating_add(entry_size);
 			check_total_size(total_size, limits)?;
@@ -237,11 +253,17 @@ impl<'a> TarArchive<'a> {
 			));
 		}
 
-		if !saw_header && !bytes.is_empty() && !bytes.iter().all(|&b| b == 0) {
-			return Err(Error::Malformed("not a valid tar archive".into()));
+		if !saw_header {
+			while offset < bytes.len() {
+				let len = (bytes.len() - offset).min(64 << 10);
+				if bytes.at(offset, len)?.iter().any(|&b| b != 0) {
+					return Err(Error::Malformed("not a valid tar archive".into()));
+				}
+				offset += len;
+			}
 		}
 
-		Ok((Self { data, records }, entries))
+		Ok((records, entries))
 	}
 
 	/// Reads the entry at `index` under `limits`.
@@ -269,6 +291,23 @@ impl<'a> TarArchive<'a> {
 			},
 		}
 	}
+}
+
+/// Index the headers without reading the intervening file payloads.
+pub(crate) fn query(
+	mut source: Reader<impl Read + Seek>,
+	member: Option<&str>,
+	limits: Limits,
+) -> Result<Output, Error> {
+	let (records, entries) = TarArchive::index(&mut source, seek::index_limits(limits))?;
+	let Some(path) = member else {
+		return Ok(Output::Listing { format: crate::Format::Tar, entries });
+	};
+	let entry = seek::find(&entries, path)?;
+	check_entry_size(entry.size, limits, path)?;
+	let len = usize::try_from(entry.size).map_err(|_| seek::too_large())?;
+	let offset = records[entry.index()].offset;
+	Ok(Output::Member(source.payload(offset, len)?))
 }
 
 /// Advances `offset` past `payload_len` bytes rounded up to a 512-byte

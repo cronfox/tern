@@ -321,6 +321,154 @@ fn multi_format_audio_end_to_end() {
 	assert_audio_format("M4A (AAC)", &m4a);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stream_http_mp4_decodes_and_seeks_after_caller_releases_source() {
+	use std::{
+		io::{self, BufRead as _, BufReader, Write as _},
+		net::{SocketAddr, TcpListener, TcpStream},
+	};
+
+	use stencil_av::StreamSource;
+	use stencil_thread::{Builder, Qos};
+
+	if !ffmpeg_available() {
+		return;
+	}
+
+	// H.264 can't use the portable decoder on desktop. Red then blue
+	// distinguishes a real seek from merely advancing the displayed time.
+	let tmp = TempDir::new("stream");
+	let mp4 = tmp.file("two.mp4");
+	run_ffmpeg(
+		&[
+			"-f",
+			"lavfi",
+			"-i",
+			"color=red:s=32x32:d=1:r=5",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=blue:s=32x32:d=1:r=5",
+			"-filter_complex",
+			"[0:v][1:v]concat=n=2:v=1:a=0",
+			"-c:v",
+			"libx264",
+			"-g",
+			"5",
+			"-pix_fmt",
+			"yuv420p",
+		],
+		&mp4,
+	)
+	.unwrap();
+
+	struct Movie {
+		addr:  SocketAddr,
+		bytes: Arc<[u8]>,
+	}
+	impl StreamSource for Movie {
+		fn len(&self) -> u64 {
+			self.bytes.len() as u64
+		}
+
+		fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+			io::Read::read(&mut &self.bytes[offset as usize..], buf)
+		}
+
+		fn playback_url(&self) -> io::Result<stencil_av::PlaybackUrl> {
+			Ok(stencil_av::PlaybackUrl::new(format!("http://{}/private/two.mp4", self.addr), ()))
+		}
+	}
+	impl Drop for Movie {
+		fn drop(&mut self) {
+			// Wake accept with an empty connection.
+			drop(TcpStream::connect(self.addr));
+		}
+	}
+
+	let bytes: Arc<[u8]> = std::fs::read(mp4).unwrap().into();
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let source = Arc::new(Movie { addr: listener.local_addr().unwrap(), bytes: bytes.clone() });
+	let (closed, done) = flume::bounded(1);
+	let server = Builder::new("av-test-http", Qos::User)
+		.spawn(move || {
+			for socket in listener.incoming() {
+				let mut socket = socket.unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(3)))
+					.unwrap();
+				let mut lines = BufReader::new(&socket).lines();
+				let Some(Ok(request)) = lines.next() else {
+					break;
+				};
+				assert!(request.contains(" /private/two.mp4 "));
+				let mut range = None;
+				for line in lines
+					.map_while(Result::ok)
+					.take_while(|line| !line.is_empty())
+				{
+					if let Some(bounds) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+						let (start, end) = bounds.split_once('-').unwrap();
+						range = Some((
+							start.parse::<usize>().unwrap(),
+							end.parse::<usize>()
+								.unwrap_or(bytes.len() - 1)
+								.min(bytes.len() - 1),
+						));
+					}
+				}
+				let (status, body) = if let Some((start, end)) = range {
+					if start > end {
+						let _ = write!(
+							socket,
+							"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes \
+							 */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+							bytes.len()
+						);
+						continue;
+					}
+					(
+						format!(
+							"206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}",
+							bytes.len()
+						),
+						&bytes[start..=end],
+					)
+				} else {
+					("200 OK".to_owned(), &*bytes)
+				};
+				let _ = write!(
+					socket,
+					"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: \
+					 video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+					body.len()
+				);
+				if request.starts_with("GET ") {
+					let _ = socket.write_all(body);
+				}
+			}
+			let _ = closed.send(());
+		})
+		.unwrap();
+	let player =
+		VideoPlayer::open(MediaSource::stream(source, Some("mp4".into())), true, None).unwrap();
+	assert!(player.copy_frame_rgba().unwrap().pixel(16, 16).0[0] > 200);
+	let duration = player.state().duration_secs.expect("stream duration");
+	assert!((duration - 2.0).abs() < 0.05, "unexpected stream duration {duration}");
+	player.seek(1.2);
+	assert!(wait_until(Duration::from_secs(3), || {
+		player
+			.copy_frame_rgba()
+			.is_some_and(|frame| frame.pixel(16, 16).0[2] > 200)
+	}));
+	drop(player);
+	done
+		.recv_timeout(Duration::from_secs(3))
+		.expect("player retained the HTTP source");
+	server.join().unwrap();
+}
+
 #[test]
 fn multi_format_video_end_to_end() {
 	if !ffmpeg_available() {

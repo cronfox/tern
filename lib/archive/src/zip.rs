@@ -12,7 +12,10 @@ mod builder;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
+use std::{
+	borrow::Cow,
+	io::{Read, Seek},
+};
 
 use aes::{Aes128, Aes192, Aes256};
 pub use builder::Builder;
@@ -31,6 +34,7 @@ use crate::{
 	EntryKind, Error, Limits, Method, codecs,
 	gzip::{crc32, crc32_byte},
 	normalize_path,
+	seek::{self, Output, Reader, Source},
 	util::{ct_eq, pbkdf2_hmac_sha1},
 };
 
@@ -221,34 +225,40 @@ impl<'a> Archive<'a> {
 		limits: Limits,
 		include_dirs: bool,
 	) -> Result<Self, Error> {
-		let end = find_end(bytes)
+		let mut source = bytes;
+		let entries = Self::index(&mut source, limits, include_dirs)?;
+		Ok(Self { bytes, entries })
+	}
+
+	fn index(
+		source: &mut impl Source,
+		limits: Limits,
+		include_dirs: bool,
+	) -> Result<Vec<Entry>, Error> {
+		let tail_len = source.len().min(END_LEN + MAX_COMMENT);
+		let base = source.len() - tail_len;
+		let tail = source.at(base, tail_len)?;
+		let end = find_end(tail)
 			.ok_or_else(|| malformed(stencil_i18n::tr!("error.it_is_not_a_zip_archive")))?;
-		let (size, offset, directory_end) = match zip64_end(bytes, end) {
-			Some(record) => (
-				u64_at(bytes, record + 40).ok_or_else(early)?,
-				u64_at(bytes, record + 48).ok_or_else(early)?,
-				record,
-			),
-			None => (
-				u64::from(u32_at(bytes, end + 12).ok_or_else(early)?),
-				u64::from(u32_at(bytes, end + 16).ok_or_else(early)?),
-				end,
-			),
-		};
+		let size = u64::from(u32_at(tail, end + 12).ok_or_else(early)?);
+		let offset = u64::from(u32_at(tail, end + 16).ok_or_else(early)?);
+		let end = base + end;
+		let (size, offset, directory_end) =
+			zip64_directory(source, end)?.unwrap_or((size, offset, end));
 		let size = usize::try_from(size).map_err(|_| early())?;
 		let start = directory_end.checked_sub(size).ok_or_else(early)?;
+		let directory = source.at(start, size)?;
 		// Bytes before the archive (a self-extractor stub) shift every offset;
 		// the directory ends right before the end record either way.
 		let shift = match usize::try_from(offset) {
 			Ok(at) if at == start => 0,
-			_ if u32_at(bytes, start) == Some(CENTRAL) || size == 0 => {
+			_ if u32_at(directory, 0) == Some(CENTRAL) || size == 0 => {
 				u64::try_from(start).map_or_default(|s| s.saturating_sub(offset))
 			},
 			_ => {
 				return Err(malformed(stencil_i18n::tr!("error.its_zip_central_directory_is_missing")));
 			},
 		};
-		let directory = &bytes[start..directory_end];
 		let cap = (directory.len() / CENTRAL_LEN).min(limits.max_entries);
 		let mut entries = Vec::with_capacity(cap);
 		let mut count = 0usize;
@@ -278,7 +288,7 @@ impl<'a> Archive<'a> {
 			}
 			entries.push(entry);
 		}
-		Ok(Self { bytes, entries })
+		Ok(entries)
 	}
 
 	/// Its entries in central directory order.
@@ -342,6 +352,22 @@ impl<'a> Archive<'a> {
 		limits: Limits,
 		password: Option<&str>,
 	) -> Result<Cow<'a, [u8]>, Error> {
+		let mut source = self.bytes;
+		let (start, len, aes) = Self::payload_range(&mut source, entry, limits, password)?;
+		let data = self
+			.bytes
+			.get(start..)
+			.and_then(|tail| tail.get(..len))
+			.ok_or_else(early)?;
+		Self::decode(Cow::Borrowed(data), entry, aes, limits, password)
+	}
+
+	fn payload_range(
+		source: &mut impl Source,
+		entry: &Entry,
+		limits: Limits,
+		password: Option<&str>,
+	) -> Result<(usize, usize, Option<AesInfo>), Error> {
 		let name = &entry.name;
 		let encrypted = entry.flags & ENCRYPTED != 0;
 		if encrypted && password.is_none() {
@@ -355,14 +381,15 @@ impl<'a> Archive<'a> {
 			)));
 		}
 		let at = usize::try_from(entry.offset).map_err(|_| early())?;
-		if u32_at(self.bytes, at) != Some(LOCAL) {
+		let header = source.at(at, LOCAL_LEN)?;
+		if u32_at(header, 0) != Some(LOCAL) {
 			return Err(malformed(stencil_i18n::tr!(
 				"error.the_zip_entry_has_no_local_header",
 				name = name.as_str()
 			)));
 		}
-		let name_len = u16_at(self.bytes, at + 26).ok_or_else(early)?;
-		let extra_len = u16_at(self.bytes, at + 28).ok_or_else(early)?;
+		let name_len = u16_at(header, 26).ok_or_else(early)?;
+		let extra_len = u16_at(header, 28).ok_or_else(early)?;
 		let local_extra_start = at
 			.checked_add(LOCAL_LEN)
 			.and_then(|pos| pos.checked_add(usize::from(name_len)))
@@ -371,29 +398,29 @@ impl<'a> Archive<'a> {
 			.checked_add(usize::from(extra_len))
 			.ok_or_else(early)?;
 		let len = usize::try_from(entry.compressed).map_err(|_| early())?;
-		let data = data_start
-			.checked_add(len)
-			.and_then(|end| self.bytes.get(data_start..end))
-			.ok_or_else(early)?;
+		let aes = if encrypted && entry.method == WINZIP_AES && entry.aes.is_none() {
+			parse_winzip_aes_from_extra(source.at(local_extra_start, usize::from(extra_len))?)
+		} else {
+			entry.aes
+		};
+		Ok((data_start, len, aes))
+	}
 
-		if encrypted {
-			let pw = password.expect("checked above");
+	fn decode(
+		data: Cow<'a, [u8]>,
+		entry: &Entry,
+		aes: Option<AesInfo>,
+		limits: Limits,
+		password: Option<&str>,
+	) -> Result<Cow<'a, [u8]>, Error> {
+		let name = &entry.name;
+		if entry.is_encrypted() {
+			let pw = password.ok_or(Error::PasswordRequired)?;
 			if entry.method == WINZIP_AES {
-				let aes = entry
-					.aes
-					.or_else(|| {
-						self
-							.bytes
-							.get(local_extra_start..data_start)
-							.and_then(parse_winzip_aes_from_extra)
-					})
-					.ok_or_else(|| {
-						malformed(stencil_i18n::tr!(
-							"error.the_zip_entry_is_corrupt",
-							name = name.as_str()
-						))
-					})?;
-				let decrypted = decrypt_winzip_aes(data, pw, aes)?;
+				let aes = aes.ok_or_else(|| {
+					malformed(stencil_i18n::tr!("error.the_zip_entry_is_corrupt", name = name.as_str()))
+				})?;
+				let decrypted = decrypt_winzip_aes(&data, pw, aes)?;
 				let out = decompress_payload(&decrypted, aes.actual_method, entry, limits)?;
 				if aes.version == 1 && (entry.crc != 0 || entry.size >= 20) && crc32(&out) != entry.crc
 				{
@@ -404,7 +431,7 @@ impl<'a> Archive<'a> {
 				}
 				return Ok(Cow::Owned(out));
 			}
-			let decrypted = decrypt_zipcrypto(data, pw, entry)?;
+			let decrypted = decrypt_zipcrypto(&data, pw, entry)?;
 			let out =
 				decompress_payload(&decrypted, entry.method, entry, limits).map_err(
 					|err| match err {
@@ -419,14 +446,14 @@ impl<'a> Archive<'a> {
 		}
 
 		let bytes = match entry.method {
-			STORED if entry.compressed == entry.size => Cow::Borrowed(data),
+			STORED if entry.compressed == entry.size => data,
 			STORED => {
 				return Err(malformed(stencil_i18n::tr!(
 					"error.the_stored_zip_entry_has_two_sizes",
 					name = name.as_str()
 				)));
 			},
-			other => Cow::Owned(decompress_payload(data, other, entry, limits)?),
+			other => Cow::Owned(decompress_payload(&data, other, entry, limits)?),
 		};
 		if crc32(&bytes) != entry.crc {
 			return Err(malformed(stencil_i18n::tr!(
@@ -643,22 +670,95 @@ pub(crate) fn find_end(bytes: &[u8]) -> Option<usize> {
 	})
 }
 
-/// Where the ZIP64 end of central directory record starts, when a locator
-/// precedes the end record at `end`: where the locator says, or right
-/// before the locator when prepended bytes shifted it.
-fn zip64_end(bytes: &[u8], end: usize) -> Option<usize> {
-	let locator = end.checked_sub(LOCATOR64_LEN)?;
-	if u32_at(bytes, locator) != Some(LOCATOR64) {
-		return None;
+/// ZIP64 directory size, recorded offset and absolute end. A prepended
+/// self-extractor can shift the recorded offset; try the adjacent record too.
+fn zip64_directory(
+	source: &mut impl Source,
+	end: usize,
+) -> Result<Option<(u64, u64, usize)>, Error> {
+	let Some(locator) = end.checked_sub(LOCATOR64_LEN) else {
+		return Ok(None);
+	};
+	let bytes = source.at(locator, LOCATOR64_LEN)?;
+	if u32_at(bytes, 0) != Some(LOCATOR64) {
+		return Ok(None);
 	}
-	let stated = u64_at(bytes, locator + 8).and_then(|at| usize::try_from(at).ok());
+	let stated = u64_at(bytes, 8).and_then(|at| usize::try_from(at).ok());
 	let adjacent = locator.checked_sub(END64_LEN);
-	[stated, adjacent].into_iter().flatten().find(|&at| {
-		u32_at(bytes, at) == Some(END64)
-			&& at
-				.checked_add(END64_LEN)
-				.is_some_and(|record_end| record_end <= locator)
-	})
+	for at in [stated, adjacent].into_iter().flatten() {
+		if at.checked_add(END64_LEN).is_none_or(|stop| stop > locator) {
+			continue;
+		}
+		let record = source.at(at, END64_LEN)?;
+		if u32_at(record, 0) == Some(END64) {
+			return Ok(Some((
+				u64_at(record, 40).ok_or_else(early)?,
+				u64_at(record, 48).ok_or_else(early)?,
+				at,
+			)));
+		}
+	}
+	Ok(None)
+}
+
+pub(crate) fn has_directory(source: &mut impl Source) -> Result<bool, Error> {
+	let len = source.len().min(END_LEN + MAX_COMMENT);
+	Ok(find_end(source.at(source.len() - len, len)?).is_some())
+}
+
+pub(crate) fn query(
+	mut source: Reader<impl Read + Seek>,
+	member: Option<&str>,
+	password: Option<&str>,
+	limits: Limits,
+) -> Result<Output, Error> {
+	let entries = Archive::index(&mut source, seek::index_limits(limits), true)?;
+	if let Some(path) = member {
+		let entry = entries
+			.iter()
+			.rev()
+			.find(|e| e.name == path && e.kind != EntryKind::Directory)
+			.filter(|e| e.kind == EntryKind::File)
+			.ok_or_else(|| Error::NotFound(path.into()))?;
+		let (start, len, aes) = Archive::payload_range(&mut source, entry, limits, password)?;
+		let data = source.payload(start, len)?;
+		let bytes = Archive::decode(Cow::Owned(data), entry, aes, limits, password)?;
+		return Ok(Output::Member(bytes.into_owned()));
+	}
+	// A stored ZIP symlink's short payload is its display target. Treat it
+	// as metadata, never as a filesystem path or an extraction destination.
+	let mut link_target = |entry: &Entry| -> Option<String> {
+		if entry.kind != EntryKind::Symlink
+			|| entry.method != STORED
+			|| entry.is_encrypted()
+			|| entry.size > 4096
+			|| entry.compressed != entry.size
+		{
+			return None;
+		}
+		let (start, len, _) = Archive::payload_range(&mut source, entry, limits, None).ok()?;
+		let bytes = source.at(start, len).ok()?;
+		if crc32(bytes) != entry.crc {
+			return None;
+		}
+		std::str::from_utf8(bytes).ok().map(str::to_owned)
+	};
+	let entries = entries
+		.into_iter()
+		.enumerate()
+		.map(|(index, entry)| crate::Entry {
+			kind: entry.kind,
+			size: entry.size,
+			compressed: Some(entry.compressed),
+			method: entry.method(),
+			encrypted: entry.is_encrypted(),
+			modified: entry.modified,
+			link_target: link_target(&entry),
+			path: entry.name,
+			index,
+		})
+		.collect();
+	Ok(Output::Listing { format: crate::Format::Zip, entries })
 }
 
 /// The central directory file header at the start of `record`: the entry

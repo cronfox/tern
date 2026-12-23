@@ -117,6 +117,7 @@ pub mod limits;
 mod marks;
 pub mod minimap;
 mod occur;
+pub mod paged;
 pub mod paint;
 mod quote;
 mod rows;
@@ -483,6 +484,8 @@ pub struct CodeView {
 	carets:     Carets,
 	/// Find, occurrences and the selection runs that grow from the text.
 	search:     Search,
+	/// Only read-only, windowed documents route navigation to a page source.
+	pages:      Option<Box<paged::Window>>,
 	/// The scrollbar's marks and fade.
 	rail:       Rail,
 	/// The git changes and the elements showing them.
@@ -877,6 +880,7 @@ impl CodeView {
 			layout,
 			nodes: ViewNodes { root, text, bar, minimap },
 			sels: Selections::caret(0),
+			pages: None,
 			rows: Rows {
 				frame,
 				pool: Vec::new(),

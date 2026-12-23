@@ -64,6 +64,25 @@ pub struct VisibleRow<'a> {
 	pub expanded: bool,
 }
 
+/// One metadata-only listing row. No backend index or payload crosses the
+/// source boundary; an extraction addresses the normalized member path.
+pub struct ArchiveMember {
+	/// Normalized archive-internal path.
+	pub path:        String,
+	/// Directory, file or symbolic link.
+	pub kind:        EntryKind,
+	/// Uncompressed length.
+	pub size:        u64,
+	/// Compressed length, when tracked.
+	pub compressed:  Option<u64>,
+	/// Display label of the compression method.
+	pub method:      String,
+	/// Whether extraction needs a password.
+	pub encrypted:   bool,
+	/// Symbolic link target, when known.
+	pub link_target: Option<String>,
+}
+
 /// Hierarchical folder tree and summary statistics for an opened archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveTree {
@@ -96,10 +115,33 @@ impl ArchiveTree {
 		archive_bytes: u64,
 		fallback_name: Option<&str>,
 	) -> Self {
+		Self::from_members(
+			format_label,
+			entries.iter().map(|entry| ArchiveMember {
+				path:        normalize_path(&entry.path),
+				kind:        entry.kind,
+				size:        entry.size,
+				compressed:  entry.compressed,
+				method:      entry.method.label().into_owned(),
+				encrypted:   entry.encrypted,
+				link_target: entry.link_target.clone(),
+			}),
+			archive_bytes,
+			fallback_name,
+		)
+	}
+
+	/// Builds the same folder tree from a metadata-only source listing.
+	pub fn from_members(
+		format_label: impl Into<String>,
+		entries: impl ExactSizeIterator<Item = ArchiveMember>,
+		archive_bytes: u64,
+		fallback_name: Option<&str>,
+	) -> Self {
 		let mut roots: Vec<ArchiveNode> = Vec::new();
 		let single_stream = entries.len() == 1;
-		for entry in entries {
-			let mut norm = normalize_path(&entry.path);
+		for mut entry in entries {
+			let mut norm = std::mem::take(&mut entry.path);
 			if norm.is_empty() {
 				if single_stream && entry.kind != EntryKind::Directory {
 					fallback_name
@@ -199,15 +241,10 @@ fn insert_entry(
 	segments: &[&str],
 	depth: usize,
 	full_path: &str,
-	entry: &Entry,
+	entry: ArchiveMember,
 ) {
 	let seg = segments[depth];
 	let is_last = depth + 1 == segments.len();
-	let prefix = if is_last {
-		full_path.to_owned()
-	} else {
-		segments[..=depth].join("/")
-	};
 	if !is_last {
 		let idx = if let Some(idx) = siblings
 			.iter()
@@ -217,7 +254,7 @@ fn insert_entry(
 		} else {
 			siblings.push(ArchiveNode {
 				name:        seg.to_owned(),
-				path:        prefix,
+				path:        segments[..=depth].join("/"),
 				kind:        EntryKind::Directory,
 				size:        0,
 				compressed:  None,
@@ -241,7 +278,7 @@ fn insert_entry(
 		} else {
 			siblings.push(ArchiveNode {
 				name:        seg.to_owned(),
-				path:        prefix,
+				path:        full_path.to_owned(),
 				kind:        EntryKind::Directory,
 				size:        0,
 				compressed:  None,
@@ -256,14 +293,14 @@ fn insert_entry(
 	}
 	let node = ArchiveNode {
 		name:        seg.to_owned(),
-		path:        prefix,
+		path:        full_path.to_owned(),
 		kind:        entry.kind,
 		size:        entry.size,
 		compressed:  entry.compressed,
 		file_count:  1,
-		method:      Some(entry.method.label().into_owned()),
+		method:      Some(entry.method),
 		encrypted:   entry.encrypted,
-		link_target: entry.link_target.clone(),
+		link_target: entry.link_target,
 		children:    Vec::new(),
 	};
 	if let Some(existing) = siblings
@@ -445,12 +482,37 @@ fn format_file_count(count: usize) -> String {
 
 /// Why opening an archive or extracting an entry failed.
 #[derive(Clone, Debug)]
-enum ArchiveFailure {
+pub enum ArchiveFailure {
 	/// Archive or entry requires a password (with an optional error detail when
 	/// a password was already attempted).
 	PasswordRequired(Option<String>),
 	/// Any other open/extraction failure.
 	Error(String),
+}
+
+/// On-demand access to one revision of an archive. Both operations can
+/// block and run only on the view's listing and extraction workers.
+pub trait ArchiveSource: Send + Sync {
+	/// List metadata without transferring file payloads.
+	fn list(
+		&self,
+		password: Option<&str>,
+		canceled: &dyn Fn() -> bool,
+	) -> Result<ArchiveTree, ArchiveFailure>;
+	/// Read one member, identified by its path in the tree. Stop pulling
+	/// chunks when `canceled` reports that the view no longer needs them.
+	fn extract(
+		&self,
+		path: &str,
+		password: Option<&str>,
+		canceled: &dyn Fn() -> bool,
+	) -> Result<Arc<[u8]>, ArchiveFailure>;
+}
+
+#[derive(Clone)]
+enum Input {
+	Bytes(Arc<[u8]>),
+	Source(Arc<dyn ArchiveSource>),
 }
 
 /// What the password prompt is currently unlocking.
@@ -472,7 +534,7 @@ struct PasswordPrompt {
 	error:  Option<String>,
 }
 
-/// Result returned by [`ExtractTask`].
+/// Result returned by a member extraction worker.
 struct ExtractResult {
 	/// Archive-internal path requested.
 	path:         String,
@@ -539,8 +601,10 @@ pub struct ArchiveView {
 	tree_el:      NodeId,
 	/// Waker handed to background workers.
 	waker:        Wake,
-	/// Archive bytes currently loaded.
-	bytes:        Option<Arc<[u8]>>,
+	/// Local bytes or a revision-specific archive reader.
+	input:        Option<Input>,
+	/// Prevents a queued attachment action outliving its source.
+	epoch:        u64,
 	/// Archive file path/name used for format detection.
 	name:         String,
 	/// Last password entered by the user for this archive.
@@ -556,9 +620,9 @@ pub struct ArchiveView {
 	/// Active filter substring.
 	filter:       String,
 	/// Open/list worker in flight.
-	reading:      Option<work::Handle<Result<ArchiveTree, ArchiveFailure>>>,
+	reading:      Option<Pending<Result<ArchiveTree, ArchiveFailure>>>,
 	/// Entry extraction worker in flight (`(entry_path, handle)`).
-	extracting:   Option<(String, work::Handle<ExtractResult>)>,
+	extracting:   Option<(String, Pending<ExtractResult>)>,
 	/// Non-password extraction error shown in [`Self::banner_host`].
 	banner_error: Option<String>,
 }
@@ -621,7 +685,8 @@ impl ArchiveView {
 			cols,
 			tree_el,
 			waker,
-			bytes: None,
+			input: None,
+			epoch: 0,
 			name: String::new(),
 			password: None,
 			pw_prompt: None,
@@ -675,13 +740,45 @@ impl ArchiveView {
 	/// Loads archive `bytes` named `name` on a background worker. No-op when
 	/// the same bytes and name are already shown.
 	pub fn show(&mut self, ui: &mut Document, bytes: &Arc<[u8]>, name: &str) {
-		if self.bytes.as_ref().is_some_and(|b| Arc::ptr_eq(b, bytes)) && self.name == name {
+		if matches!(&self.input, Some(Input::Bytes(b)) if Arc::ptr_eq(b, bytes)) && self.name == name
+		{
 			return;
 		}
 		self.clear(ui);
-		self.bytes = Some(Arc::clone(bytes));
+		self.input = Some(Input::Bytes(Arc::clone(bytes)));
 		name.clone_into(&mut self.name);
 		self.spawn_open(ui);
+	}
+
+	/// Shows an on-demand archive. Reuse the same source for a given revision;
+	/// replacement cancels older work and forgets its password.
+	pub fn show_source(&mut self, ui: &mut Document, source: &Arc<dyn ArchiveSource>, name: &str) {
+		if matches!(&self.input, Some(Input::Source(s)) if Arc::ptr_eq(s, source))
+			&& self.name == name
+		{
+			return;
+		}
+		self.clear(ui);
+		self.input = Some(Input::Source(Arc::clone(source)));
+		name.clone_into(&mut self.name);
+		self.spawn_open(ui);
+	}
+
+	/// Stop transfers when the file view changes modes. A settled listing
+	/// remains useful; a canceled one needs a fresh `show_source` on return.
+	pub(crate) fn hide(&mut self, ui: &mut Document) {
+		if !matches!(self.input, Some(Input::Source(_))) {
+			return;
+		}
+		if self.reading.is_some() {
+			self.input = None;
+			self.clear(ui);
+		} else {
+			self.epoch = self.epoch.wrapping_add(1);
+			if self.extracting.take().is_some() {
+				self.render_rows(ui);
+			}
+		}
 	}
 
 	/// Per frame: polls listing and extraction workers and updates the DOM when
@@ -740,8 +837,14 @@ impl ArchiveView {
 							self.render_rows(ui);
 							let root = self.root;
 							let name = result.display_name;
+							let epoch = self.epoch;
 							ui.after_for(root, 0.0, move |ui| {
-								ui.emit(root, EditorAction::OpenAttachment { name, bytes });
+								if ui
+									.state::<ArchiveView>(root)
+									.is_some_and(|view| view.epoch == epoch)
+								{
+									ui.emit(root, EditorAction::OpenAttachment { name, bytes });
+								}
 							});
 						},
 						Err(ArchiveFailure::PasswordRequired(detail)) => {
@@ -801,23 +904,19 @@ impl ArchiveView {
 		if self.extracting.is_some() {
 			return;
 		}
-		let Some(bytes) = self.bytes.clone() else {
+		let Some(input) = self.input.clone() else {
 			return;
 		};
 		self.banner_error = None;
 		self.render_banner(ui);
-		let handle = work::spawn(
-			ExtractTask {
-				bytes,
-				archive_name: self.name.clone(),
-				entry_path: path.to_owned(),
-				display_name: display_name.to_owned(),
-				password: self.password.clone(),
-				locale: stencil_i18n::active_locale(),
-				done: false,
-			},
-			self.waker.clone(),
-		);
+		let archive_name = self.name.clone();
+		let entry_path = path.to_owned();
+		let display_name = display_name.to_owned();
+		let password = self.password.clone();
+		let handle = input.spawn(self.waker.clone(), move |input, canceled| {
+			let outcome = input.extract(&archive_name, &entry_path, password.as_deref(), canceled);
+			ExtractResult { path: entry_path, display_name, outcome }
+		});
 		self.extracting = Some((path.to_owned(), handle));
 		self.render_rows(ui);
 	}
@@ -846,27 +945,23 @@ impl ArchiveView {
 		self.render_banner(ui);
 	}
 
-	/// Spawns the archive listing worker with the current bytes and password.
+	/// Spawns the archive listing worker with the current input and password.
 	fn spawn_open(&mut self, ui: &mut Document) {
-		let Some(bytes) = self.bytes.clone() else {
+		let Some(input) = self.input.clone() else {
 			return;
 		};
-		self.reading = Some(work::spawn(
-			OpenTask {
-				bytes,
-				name: self.name.clone(),
-				password: self.password.clone(),
-				locale: stencil_i18n::active_locale(),
-				done: false,
-			},
-			self.waker.clone(),
-		));
+		let name = self.name.clone();
+		let password = self.password.clone();
+		self.reading = Some(input.spawn(self.waker.clone(), move |input, canceled| {
+			input.list(&name, password.as_deref(), canceled)
+		}));
 		ui.add_class(self.root, "loading");
 		ui.remove_class(self.root, "failed");
 	}
 
 	/// Resets view state before showing a different archive.
 	fn clear(&mut self, ui: &mut Document) {
+		self.epoch = self.epoch.wrapping_add(1);
 		self.reading = None;
 		self.extracting = None;
 		self.tree = None;
@@ -1036,7 +1131,7 @@ impl ArchiveView {
 				for (row, node, is_dir, icon, path, display_name) in entries, key = (node.path.clone(), is_dir) {
 					<button class="ed-arch-row" class:dir={is_dir} class:file={!is_dir}
 						class:encrypted={node.encrypted} class:busy={busy_path == Some(node.path.as_str())}
-						type="button" role="treeitem"
+						type="button" role="treeitem" disabled={(node.kind == EntryKind::Symlink).then_some(true)}
 						aria-expanded={is_dir.then_some(if row.expanded { "true" } else { "false" })}
 						style:padding-left={BASE_PAD_PX + row.depth * INDENT_PX}
 						on:click={move |ui, _| {
@@ -1103,32 +1198,6 @@ fn submit_password_input(ui: &mut Document, root: NodeId) {
 	});
 }
 
-/// Resolves the [`Format`] of `bytes` named `name`.
-fn resolve_format(name: &str, bytes: &[u8]) -> Option<Format> {
-	Format::detect(name, bytes)
-}
-
-/// Opens an archive from `bytes` (with an optional `password` when supported).
-fn open_archive<'a>(
-	bytes: &'a [u8],
-	format: Format,
-	limits: Limits,
-	password: Option<&str>,
-) -> Result<Archive<'a>, Error> {
-	Archive::open_with_password(bytes, format, limits, password)
-}
-
-/// Reads `entry` from `archive` under `limits` (with an optional `password`
-/// when supported).
-fn read_archive_entry<'a>(
-	archive: &Archive<'a>,
-	entry: &Entry,
-	limits: Limits,
-	password: Option<&str>,
-) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
-	archive.read_entry_with_password(entry, limits, password)
-}
-
 /// Classifies a `stencil_archive::Error` into password-required vs general
 /// failure.
 fn classify_error(err: Error, had_password: bool) -> ArchiveFailure {
@@ -1141,107 +1210,146 @@ fn classify_error(err: Error, had_password: bool) -> ArchiveFailure {
 	}
 }
 
-/// Background task that opens an archive and builds its [`ArchiveTree`].
-struct OpenTask {
-	/// Raw archive bytes.
-	bytes:    Arc<[u8]>,
-	/// Archive file name/path for format detection.
-	name:     String,
-	/// Optional password supplied by the user.
-	password: Option<String>,
-	/// Active locale of the view that spawned this task.
-	locale:   stencil_i18n::Locale,
-	/// Published flag.
-	done:     bool,
+/// Local parsing uses the code queue. A blocking host query must never
+/// occupy one of those workers, even if the host stalls during a read.
+enum Pending<T> {
+	Local(work::Handle<T>),
+	#[cfg(native)]
+	Remote(flume::Receiver<T>),
 }
 
-impl work::Task for OpenTask {
-	type Out = Result<ArchiveTree, ArchiveFailure>;
+impl<T> Pending<T> {
+	fn drain(&self, accept: impl FnMut(T)) -> bool {
+		match self {
+			Self::Local(handle) => handle.drain(accept),
+			#[cfg(native)]
+			Self::Remote(rx) => match rx.try_recv() {
+				Ok(value) => {
+					let mut accept = accept;
+					accept(value);
+					true
+				},
+				Err(flume::TryRecvError::Empty) => false,
+				Err(flume::TryRecvError::Disconnected) => true,
+			},
+		}
+	}
+}
 
-	fn run(&mut self, _budget: &work::Budget, out: &mut Vec<Self::Out>) -> bool {
-		if !self.done {
-			self.done = true;
-			let res = stencil_i18n::with_locale(self.locale.clone(), || {
-				let Some(format) = resolve_format(&self.name, &self.bytes) else {
-					return Err(ArchiveFailure::Error(
-						tr!("data_archive.unsupported_format").into_owned(),
-					));
-				};
-				let had_pw = self.password.is_some();
-				let archive =
-					open_archive(&self.bytes, format, Limits::DEFAULT, self.password.as_deref())
-						.map_err(|err| classify_error(err, had_pw))?;
-				let fallback = fallback_stream_name(&self.name);
-				Ok(ArchiveTree::build(
-					archive.format().label(),
-					archive.entries(),
-					self.bytes.len() as u64,
-					fallback.as_deref(),
-				))
-			});
-			out.push(res);
+struct Local<F>(Option<F>);
+
+impl<F, T> work::Task for Local<F>
+where
+	F: FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+	T: Send + 'static,
+{
+	type Out = T;
+
+	fn run(&mut self, budget: &work::Budget, out: &mut Vec<T>) -> bool {
+		if let Some(run) = self.0.take() {
+			out.push(run(&|| budget.canceled()));
 		}
 		true
 	}
 }
 
-/// Background task that extracts a single entry from an archive.
-struct ExtractTask {
-	/// Raw archive bytes.
-	bytes:        Arc<[u8]>,
-	/// Archive file name/path for format detection.
-	archive_name: String,
-	/// Normalized entry path inside the archive.
-	entry_path:   String,
-	/// File name passed to [`EditorAction::OpenAttachment`].
-	display_name: String,
-	/// Optional password supplied by the user.
-	password:     Option<String>,
-	/// Active locale of the view that spawned this task.
-	locale:       stencil_i18n::Locale,
-	/// Published flag.
-	done:         bool,
+impl Input {
+	fn spawn<T: Send + 'static>(
+		self,
+		wake: Wake,
+		job: impl FnOnce(&Self, &dyn Fn() -> bool) -> T + Send + 'static,
+	) -> Pending<T> {
+		#[cfg(native)]
+		let remote = matches!(self, Self::Source(_));
+		let locale = stencil_i18n::active_locale();
+		let run = move |canceled: &dyn Fn() -> bool| {
+			stencil_i18n::with_locale(locale, || job(&self, canceled))
+		};
+		#[cfg(native)]
+		if remote {
+			let (tx, rx) = flume::bounded(1);
+			let result = stencil_thread::blocking::run_long(
+				"archive-query",
+				stencil_thread::Qos::User,
+				move || {
+					// The view owns the sole receiver. Closing, hiding or
+					// replacing it cancels both queued and running transfers.
+					let canceled = || tx.is_disconnected();
+					if !canceled() && tx.send(run(&canceled)).is_ok() {
+						wake.wake();
+					}
+				},
+			);
+			if let Err(error) = result {
+				tracing::warn!(%error, "cannot start archive worker");
+			}
+			return Pending::Remote(rx);
+		}
+		Pending::Local(work::spawn(Local(Some(run)), wake))
+	}
+
+	fn list(
+		&self,
+		name: &str,
+		password: Option<&str>,
+		canceled: &dyn Fn() -> bool,
+	) -> Result<ArchiveTree, ArchiveFailure> {
+		let bytes = match self {
+			Self::Bytes(bytes) => bytes,
+			Self::Source(source) => return source.list(password, canceled),
+		};
+		let archive = local_archive(name, bytes, password)?;
+		Ok(ArchiveTree::build(
+			archive.format().label(),
+			archive.entries(),
+			bytes.len() as u64,
+			fallback_stream_name(name).as_deref(),
+		))
+	}
+
+	fn extract(
+		&self,
+		name: &str,
+		path: &str,
+		password: Option<&str>,
+		canceled: &dyn Fn() -> bool,
+	) -> Result<Arc<[u8]>, ArchiveFailure> {
+		let bytes = match self {
+			Self::Bytes(bytes) => bytes,
+			Self::Source(source) => return source.extract(path, password, canceled),
+		};
+		let archive = local_archive(name, bytes, password)?;
+		let entry = archive
+			.entries()
+			.iter()
+			.rev()
+			.find(|entry| entry.kind != EntryKind::Directory && entry.path == path)
+			.or_else(|| {
+				let [only] = archive.entries() else {
+					return None;
+				};
+				(only.path.is_empty()
+					&& fallback_stream_name(name).as_deref().unwrap_or("content") == path)
+					.then_some(only)
+			})
+			.filter(|entry| entry.kind == EntryKind::File)
+			.ok_or_else(|| ArchiveFailure::Error(Error::NotFound(path.to_owned()).to_string()))?;
+		let raw = archive
+			.read_entry_with_password(entry, Limits::DEFAULT, password)
+			.map_err(|err| classify_error(err, password.is_some()))?;
+		Ok(Arc::from(raw.as_ref()))
+	}
 }
 
-impl work::Task for ExtractTask {
-	type Out = ExtractResult;
-
-	fn run(&mut self, _budget: &work::Budget, out: &mut Vec<Self::Out>) -> bool {
-		if !self.done {
-			self.done = true;
-			let outcome = stencil_i18n::with_locale(self.locale.clone(), || {
-				let Some(format) = resolve_format(&self.archive_name, &self.bytes) else {
-					return Err(ArchiveFailure::Error(
-						tr!("data_archive.unsupported_format").into_owned(),
-					));
-				};
-				let had_pw = self.password.is_some();
-				let archive =
-					open_archive(&self.bytes, format, Limits::DEFAULT, self.password.as_deref())
-						.map_err(|err| classify_error(err, had_pw))?;
-				let entry = archive
-					.find(&self.entry_path)
-					.or_else(|| {
-						(archive.entries().len() == 1)
-							.then(|| archive.first())
-							.flatten()
-					})
-					.ok_or_else(|| {
-						ArchiveFailure::Error(Error::NotFound(self.entry_path.clone()).to_string())
-					})?;
-				let raw =
-					read_archive_entry(&archive, entry, Limits::DEFAULT, self.password.as_deref())
-						.map_err(|err| classify_error(err, had_pw))?;
-				Ok(Arc::from(raw.as_ref()))
-			});
-			out.push(ExtractResult {
-				path: self.entry_path.clone(),
-				display_name: self.display_name.clone(),
-				outcome,
-			});
-		}
-		true
-	}
+fn local_archive<'a>(
+	name: &str,
+	bytes: &'a [u8],
+	password: Option<&str>,
+) -> Result<Archive<'a>, ArchiveFailure> {
+	let format = Format::detect(name, bytes)
+		.ok_or_else(|| ArchiveFailure::Error(tr!("data_archive.unsupported_format").into_owned()))?;
+	Archive::open_with_password(bytes, format, Limits::DEFAULT, password)
+		.map_err(|err| classify_error(err, password.is_some()))
 }
 
 #[cfg(test)]
@@ -1422,6 +1530,127 @@ mod tests {
 		let (name, payload) = &attachments[0];
 		assert_eq!(name, "util.rs");
 		assert_eq!(payload.as_ref(), b"pub fn answer() -> u32 { 42 }\n");
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn hiding_cancels_inflight_listing_and_member_transfer() {
+		struct Paused {
+			started: flume::Sender<()>,
+			resume:  flume::Receiver<()>,
+			stopped: flume::Sender<bool>,
+		}
+		impl Paused {
+			fn transfer(&self, canceled: &dyn Fn() -> bool) {
+				self.started.send(()).unwrap();
+				self.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+				self.stopped.send(canceled()).unwrap();
+			}
+		}
+		impl ArchiveSource for Paused {
+			fn list(
+				&self,
+				_: Option<&str>,
+				canceled: &dyn Fn() -> bool,
+			) -> Result<ArchiveTree, ArchiveFailure> {
+				self.transfer(canceled);
+				let bytes = sample_zip();
+				let zip = Archive::open_zip(&bytes, Limits::DEFAULT).unwrap();
+				Ok(ArchiveTree::build("ZIP", zip.entries(), bytes.len() as u64, None))
+			}
+
+			fn extract(
+				&self,
+				_: &str,
+				_: Option<&str>,
+				canceled: &dyn Fn() -> bool,
+			) -> Result<Arc<[u8]>, ArchiveFailure> {
+				self.transfer(canceled);
+				Ok(Arc::from(&b"LOGO"[..]))
+			}
+		}
+		let (started, start) = flume::bounded(1);
+		let (resume, run) = flume::bounded(1);
+		let (stopped, stop) = flume::bounded(1);
+		let source: Arc<dyn ArchiveSource> = Arc::new(Paused { started, resume: run, stopped });
+		let mut app = mount_archive("local.zip", sample_zip());
+		let handle = app.file.view(&app.doc).unwrap().archive().unwrap();
+		let timeout = Duration::from_secs(3);
+		for cancel in [true, false] {
+			handle.with(&mut app.doc, |ui, view| view.show_source(ui, &source, "remote.zip"));
+			start.recv_timeout(timeout).unwrap();
+			if cancel {
+				handle.with(&mut app.doc, |ui, view| view.hide(ui));
+			}
+			resume.send(()).unwrap();
+			assert_eq!(stop.recv_timeout(timeout).unwrap(), cancel);
+			settle(&mut app);
+		}
+		assert_eq!(handle.get(&app.doc).unwrap().tree().unwrap().file_count, 5);
+		handle.with(&mut app.doc, |ui, view| view.open_entry(ui, "assets/logo.txt", "logo.txt"));
+		start.recv_timeout(timeout).unwrap();
+		handle.with(&mut app.doc, |ui, view| view.hide(ui));
+		resume.send(()).unwrap();
+		assert!(stop.recv_timeout(timeout).unwrap());
+		settle(&mut app);
+		assert!(app.attachments.borrow().is_empty());
+	}
+
+	#[test]
+	fn source_switch_discards_pending_member_and_password() {
+		struct Protected;
+		impl ArchiveSource for Protected {
+			fn list(
+				&self,
+				password: Option<&str>,
+				_: &dyn Fn() -> bool,
+			) -> Result<ArchiveTree, ArchiveFailure> {
+				if password != Some("pass") {
+					return Err(ArchiveFailure::PasswordRequired(None));
+				}
+				let data = sample_zip();
+				let archive = Archive::open_zip(&data, Limits::DEFAULT).unwrap();
+				Ok(ArchiveTree::build("ZIP", archive.entries(), data.len() as u64, None))
+			}
+
+			fn extract(
+				&self,
+				path: &str,
+				password: Option<&str>,
+				_: &dyn Fn() -> bool,
+			) -> Result<Arc<[u8]>, ArchiveFailure> {
+				let data = sample_zip();
+				let archive = Archive::open_zip(&data, Limits::DEFAULT).unwrap();
+				let bytes = archive
+					.read_with_password(path, Limits::DEFAULT, password)
+					.map_err(|err| classify_error(err, password.is_some()))?;
+				Ok(Arc::from(bytes.as_ref()))
+			}
+		}
+
+		let mut app = mount_archive("file.zip", sample_zip());
+		let handle = app.file.view(&app.doc).unwrap().archive().unwrap();
+		let first: Arc<dyn ArchiveSource> = Arc::new(Protected);
+		let next: Arc<dyn ArchiveSource> = Arc::new(Protected);
+		handle.with(&mut app.doc, |ui, view| view.show_source(ui, &first, "file.zip"));
+		settle(&mut app);
+		assert!(handle.get(&app.doc).unwrap().password_prompt_visible());
+		handle.with(&mut app.doc, |ui, view| view.submit_password(ui, "pass".into()));
+		settle(&mut app);
+		handle.with(&mut app.doc, |ui, view| {
+			view.show_source(ui, &first, "file.zip");
+			assert_eq!(view.tree().unwrap().file_count, 5);
+			view.open_entry(ui, "assets/logo.txt", "logo.txt");
+		});
+		settle(&mut app);
+		assert_eq!(app.attachments.borrow()[0].1.as_ref(), b"LOGO");
+		handle.with(&mut app.doc, |ui, view| {
+			view.open_entry(ui, "a_top.txt", "a_top.txt");
+			view.show_source(ui, &next, "file.zip");
+		});
+		settle(&mut app);
+		assert_eq!(app.attachments.borrow().len(), 1);
+		assert!(handle.get(&app.doc).unwrap().password_prompt_visible());
 	}
 
 	#[test]

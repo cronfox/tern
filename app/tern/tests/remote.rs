@@ -1208,6 +1208,125 @@ fn a_files_pane_open_before_a_host_attaches_lists_its_folder_once_the_shell_ther
 	assert!(view::files::shows(&app), "the pane shows");
 }
 
+/// A real remote connection must route text pages and jumps to the current
+/// path, not a full text replica or a stale pre-rename path.
+#[test]
+fn a_paged_log_keeps_its_remote_reader_after_a_directory_move() {
+	use view::{
+		commands::Command as Action,
+		file::{self, FileRef, Open, Where},
+	};
+
+	let (_scratch, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let (server, home) = serve_home(&dir);
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+	let before = FileRef { host, path: home.join("before") };
+	let after = FileRef { host, path: home.join("after") };
+	std::fs::create_dir(&before.path).unwrap();
+	let file = FileRef { host, path: before.path.join("worker.log") };
+	std::fs::write(&file.path, b"record abcdefghijklmno\n".repeat(12000)).unwrap();
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(&file.path)
+		.unwrap()
+		.set_len(3_u64 << 30)
+		.unwrap();
+	let mut open = Open::new(file, Where::Tab);
+	open.line = Some(7000);
+	open.col = Some(5);
+	let id = file::open(&mut app, open).unwrap();
+	let at = |app: &mut Tern, line: u32| {
+		file::tick(app, &[id], true);
+		let state = view::fileworld::state(app);
+		let row = state.as_array()?.iter().find(|row| row["id"] == id)?;
+		assert_ne!(row["load"], "failed", "{row}");
+		(row["caret"][0] == line && row["caret"][1] == 5).then_some(())
+	};
+	view_until(&mut app, "a remote line beyond the first page", |app| at(app, 7000));
+	assert!(!Action::Save.available(&app));
+	assert!(Action::GoToLine.available(&app));
+	std::fs::rename(&before.path, &after.path).unwrap();
+	file::moved(&mut app, &before, &after);
+	file::goto(&mut app, id, 10999, 4);
+	view_until(&mut app, "another jump after renaming the parent", |app| at(app, 11000));
+	assert_eq!(
+		app.session.pane(id).unwrap().file().unwrap().file.path,
+		after.path.join("worker.log")
+	);
+}
+
+/// A decoder using the private HTTP route must be able to wake the window
+/// and play a file whose home-relative name only exists on the other host.
+#[test]
+fn a_remote_movie_decodes_from_the_owning_hosts_home() {
+	use stencil_editor::VideoHandle;
+	use view::file::{self, FileRef, Open, Where};
+
+	if !["ffmpeg", "ffprobe"].into_iter().all(|cmd| {
+		Command::new(cmd)
+			.arg("-version")
+			.output()
+			.is_ok_and(|out| out.status.success())
+	}) {
+		return;
+	}
+	let (_scratch, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let (server, home) = serve_home(&dir);
+	let movie = "remote sample #1.mp4";
+	let made = Command::new("ffmpeg")
+		.args([
+			"-v",
+			"error",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=c=0x11DD44:s=48x32:d=1:r=10",
+			"-c:v",
+			"libx264",
+			"-pix_fmt",
+			"yuv420p",
+		])
+		.arg(home.join(movie))
+		.output()
+		.unwrap();
+	assert!(made.status.success(), "ffmpeg: {}", String::from_utf8_lossy(&made.stderr));
+
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+	let source = FileRef { host, path: Path::new("~").join(movie) };
+	let block = file::open(&mut app, Open::new(source, Where::Tab)).expect("remote file");
+	assert_eq!(host_of(block), host);
+	let pixel = view_until(&mut app, "the remote movie's first frame", |app| {
+		file::tick(app, &[block], true);
+		if let Some(stencil_editor::Load::Failed(error)) = file::load(app, block) {
+			panic!("cannot open remote video: {error:?}");
+		}
+		let root = app.ui.query_all(".ed-video").unwrap().into_iter().next()?;
+		let viewer = VideoHandle::from_root(root).get(&app.ui)?;
+		if let Some(frame) = viewer.copy_frame_bitmap() {
+			return Some(frame.pixel(24, 16).0);
+		}
+		if let Some(alert) = app
+			.ui
+			.query_all(".ed-av-error-s")
+			.unwrap()
+			.into_iter()
+			.next()
+		{
+			let error = app.ui.text_content(alert);
+			assert!(error.is_empty(), "cannot decode remote video: {error}");
+		}
+		None
+	});
+	let [r, g, b, a] = pixel;
+	assert!(a > 220 && g > r.max(b).saturating_add(100), "remote movie pixel: {pixel:?}");
+}
+
 #[test]
 fn a_git_block_opened_in_a_remote_window_reads_the_hosts_repository_through_its_daemon() {
 	let (_tmp, dir) = scratch();

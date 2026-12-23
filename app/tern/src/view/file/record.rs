@@ -31,6 +31,9 @@ const STEP_MS: f64 = 200.0;
 /// Whether this file offers a text table, using the bound document (never
 /// a client-side read of a path on another host).
 pub(super) fn offers_table(doc: &super::Doc) -> bool {
+	if doc.paged_text() {
+		return false;
+	}
 	let Some(format) = stencil_filetype::FileType::from_path(&doc.file.path)
 		.filter(|ty| ty.is_text())
 		.and_then(stencil_db::format::for_type)

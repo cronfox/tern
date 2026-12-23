@@ -11,7 +11,6 @@ use std::{
 	ffi::c_void,
 	ops::Deref,
 	os::windows::ffi::OsStrExt,
-	path::{Path, PathBuf},
 	ptr,
 	sync::Arc,
 	thread::JoinHandle,
@@ -25,13 +24,15 @@ use stencil_platform::audio::{AudioSink, open_sink};
 use stencil_thread::{Builder, Qos, Wake};
 
 use super::{
-	TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
-	premul_rgba_bytes_to_bitmap,
+	PlaybackInput, TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, notify_wake,
+	playback_input, premul_rgba_bytes_to_bitmap,
 };
 use crate::{AvError, MediaSource, Result};
 
 /// `MF_VERSION` for Windows Vista+ (`(2 << 16) | 0x0070`).
 const MF_VERSION: u32 = 0x0002_0070;
+/// `MFSTARTUP_FULL` enables the HTTP source resolver.
+const MFSTARTUP_FULL: u32 = 0;
 /// `MFSTARTUP_LITE`.
 const MFSTARTUP_LITE: u32 = 1;
 
@@ -444,9 +445,13 @@ impl MfSession {
 	/// # Errors
 	///
 	/// [`AvError::Backend`] when `MFStartup` fails.
-	fn start(libs: MfLibs) -> Result<Self> {
+	fn start(libs: MfLibs, input: &PlaybackInput) -> Result<Self> {
+		let flags = match input {
+			PlaybackInput::File(_) => MFSTARTUP_LITE,
+			PlaybackInput::Http { .. } => MFSTARTUP_FULL,
+		};
 		// SAFETY: initializing Media Foundation for this worker.
-		let hr = unsafe { (libs.startup)(MF_VERSION, MFSTARTUP_LITE) };
+		let hr = unsafe { (libs.startup)(MF_VERSION, flags) };
 		if hr < 0 {
 			return Err(AvError::Backend(format!("MFStartup failed (HRESULT {hr:#x})")));
 		}
@@ -540,7 +545,8 @@ impl WindowsVideoBackend {
 		headless: bool,
 		wake: Option<Wake>,
 	) -> Result<(Self, Option<TempMediaFile>)> {
-		let (path, temp_file) = materialize_path(source)?;
+		let (path, temp_file) = playback_input(source)?;
+		let local = matches!(path, PlaybackInput::File(_));
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
@@ -554,7 +560,7 @@ impl WindowsVideoBackend {
 
 		match init_rx.recv() {
 			Ok(Ok(shared)) => {
-				Ok((Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }, temp_file))
+				Ok((Self { shared, cmd_tx, worker: Mutex::new(local.then_some(worker)) }, temp_file))
 			},
 			Ok(Err(err)) => {
 				let _ = worker.join();
@@ -692,9 +698,10 @@ fn find_stream_indices(reader: &ComPtr) -> (Option<u32>, Option<u32>) {
 /// Initializes Media Foundation, opens `path` in `IMFSourceReader`, configures
 /// RGB32 video and optional float PCM audio, and decodes the initial video
 /// frame.
-fn setup_mf(path: &Path, headless: bool) -> Result<(MfContext, Option<RgbaFrameData>)> {
+fn setup_mf(path: &PlaybackInput, headless: bool) -> Result<(MfContext, Option<RgbaFrameData>)> {
 	// Moved into the context, or dropped (shutting down) when a step fails.
-	let libs = MfSession::start(MfLibs::load()?)?;
+	path.check_active()?;
+	let libs = MfSession::start(MfLibs::load()?, path)?;
 	let mut attrs_ptr: *mut c_void = ptr::null_mut();
 	// SAFETY: creating an `IMFAttributes` container for source reader
 	// configuration.
@@ -732,6 +739,7 @@ fn setup_mf(path: &Path, headless: bool) -> Result<(MfContext, Option<RgbaFrameD
 		AvError::Backend(format!("MFCreateSourceReaderFromURL failed (HRESULT {hr:#x})"))
 	})?;
 
+	path.check_active()?;
 	// Deselect every stream first so extra subtitle/metadata/secondary tracks
 	// are never emitted by `ReadSample(ANY_STREAM)`, then resolve concrete
 	// zero-based indices for the first video and first audio streams.
@@ -965,7 +973,7 @@ impl MfContext {
 /// Worker loop driving Media Foundation sample reads, pacing, seeking, and
 /// audio output.
 fn run_worker(
-	path: PathBuf,
+	path: PlaybackInput,
 	headless: bool,
 	wake: Option<Wake>,
 	init_tx: flume::Sender<Result<Arc<Mutex<SharedState>>>>,
@@ -1009,7 +1017,7 @@ fn run_worker(
 	let mut pts_origin = first_pts;
 	let mut last_pts = first_pts;
 
-	loop {
+	while !cmd_rx.is_disconnected() && path.check_active().is_ok() {
 		let cmd = if playing {
 			cmd_rx.try_recv().ok()
 		} else {

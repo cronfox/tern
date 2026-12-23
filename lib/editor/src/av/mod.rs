@@ -4,12 +4,21 @@
 mod audio;
 mod video;
 
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{
+	cell::RefCell,
+	io,
+	path::Path,
+	rc::Rc,
+	sync::{Arc, Weak},
+};
 
+use stencil_av::{MediaSource, PlaybackScope, PlaybackUrl, StreamSource};
+use stencil_code::work::{self, Budget, Handle, Task};
 use stencil_color::Rgba;
 use stencil_icons::{Icon, IconHandle};
 use stencil_kit::decorative_icon;
 use stencil_math::Rect;
+use stencil_thread::Wake;
 use stencil_ui::{
 	Document, Event, Keymap, NodeId, PaintCx, Painted, PointerButton, VarColor,
 	gfx::{self, Radii},
@@ -19,6 +28,128 @@ pub use self::{
 	audio::{AudioHandle, AudioView},
 	video::{Handoff, VideoHandle, VideoTexture, VideoView, copy_video_frame},
 };
+
+/// A new lease per open, even across a handoff. Dropping the view's token
+/// stops further range reads from a superseded probe or a queued seek,
+/// without canceling another player sharing the original source.
+struct PlaybackLease {
+	source: Arc<dyn StreamSource>,
+	alive:  Weak<PlaybackScope>,
+}
+
+impl PlaybackLease {
+	fn bind(media: &mut MediaSource) -> Option<Arc<PlaybackScope>> {
+		let MediaSource::Stream { source, .. } = media else {
+			return None;
+		};
+		let token = Arc::new(PlaybackScope::default());
+		*source = Arc::new(Self { source: source.clone(), alive: Arc::downgrade(&token) });
+		Some(token)
+	}
+
+	fn active(&self) -> io::Result<&dyn StreamSource> {
+		if self.alive.strong_count() == 0 {
+			return Err(io::ErrorKind::ConnectionAborted.into());
+		}
+		Ok(&*self.source)
+	}
+}
+
+impl StreamSource for PlaybackLease {
+	fn len(&self) -> u64 {
+		self.source.len()
+	}
+
+	fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+		self.active()?.read_at(offset, buf)
+	}
+
+	fn playback_url(&self) -> io::Result<PlaybackUrl> {
+		// Do not hold a strong scope reference across a blocking call.
+		let url = self.active()?.playback_url()?;
+		self
+			.alive
+			.upgrade()
+			.ok_or(io::ErrorKind::ConnectionAborted)?
+			.bind(&url);
+		Ok(url)
+	}
+}
+
+/// A network open or waveform can block far longer than a code-work
+/// slice. Keep the shared editor workers available for local files.
+enum MediaJob<T> {
+	Local(Handle<Result<T, String>>),
+	#[cfg(native)]
+	Remote(flume::Receiver<Result<T, String>>),
+}
+
+struct LocalJob<F>(Option<F>);
+
+impl<T: Send + 'static, F: FnOnce() -> Result<T, String> + Send + 'static> Task for LocalJob<F> {
+	type Out = Result<T, String>;
+
+	fn run(&mut self, _budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
+		if let Some(job) = self.0.take() {
+			out.push(job());
+		}
+		true
+	}
+}
+
+impl<T: Send + 'static> MediaJob<T> {
+	fn spawn(
+		wake: &Wake,
+		remote: bool,
+		job: impl FnOnce() -> Result<T, String> + Send + 'static,
+	) -> Self {
+		if remote {
+			#[cfg(native)]
+			{
+				let (tx, rx) = flume::bounded(1);
+				let wake = wake.clone();
+				let run = move || {
+					if !tx.is_disconnected() && tx.send(job()).is_ok() {
+						wake.wake();
+					}
+				};
+				if let Err(err) = stencil_thread::blocking::run(stencil_thread::Qos::User, run) {
+					tracing::warn!(%err, "media worker unavailable");
+				}
+				return Self::Remote(rx);
+			}
+			#[cfg(wasm)]
+			return Self::Local(work::spawn(
+				LocalJob(Some(|| Err("Streaming requires a native player".into()))),
+				wake.clone(),
+			));
+		}
+		Self::Local(work::spawn(LocalJob(Some(job)), wake.clone()))
+	}
+
+	fn poll(&self, _doc: &mut Document) -> Option<Result<T, String>> {
+		match self {
+			Self::Local(handle) => {
+				let mut result = None;
+				let done = handle.drain(|res| result = Some(res));
+				if result.is_some() || !done {
+					#[cfg(wasm)]
+					if result.is_none() {
+						work::drive(_doc);
+					}
+					return result;
+				}
+			},
+			#[cfg(native)]
+			Self::Remote(rx) => match rx.try_recv() {
+				Ok(result) => return Some(result),
+				Err(flume::TryRecvError::Empty) => return None,
+				Err(flume::TryRecvError::Disconnected) => {},
+			},
+		}
+		Some(Err("Media worker unavailable".into()))
+	}
+}
 
 /// Playback speed steps cycled by the transport speed button.
 pub(crate) const RATES: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];

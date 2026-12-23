@@ -18,13 +18,14 @@ use crate::{
 
 const SECTOR_SIZE: usize = 2048;
 const VD_START: usize = 16 * SECTOR_SIZE;
+pub(crate) const SNIFF_LEN: usize = VD_START + 6;
 const MAX_DIR_DEPTH: usize = 256;
 const MAX_SUSP_CONT: usize = 32;
 
 /// Returns whether `bytes` contains the ISO 9660 `CD001` signature at sector
 /// 16.
 pub fn sniff(bytes: &[u8]) -> bool {
-	bytes.get(VD_START + 1..VD_START + 6) == Some(b"CD001")
+	bytes.get(VD_START + 1..SNIFF_LEN) == Some(b"CD001")
 }
 
 #[derive(Clone)]

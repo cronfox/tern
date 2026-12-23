@@ -698,6 +698,7 @@ pub(super) fn follow(app: &mut Tern, from: &FileRef, to: &FileRef) -> bool {
 	if moved.is_empty() {
 		return false;
 	}
+	let mut rebind = Vec::new();
 	for doc in &mut app.files.docs {
 		if doc.file.host != from.host {
 			continue;
@@ -706,7 +707,22 @@ pub(super) fn follow(app: &mut Tern, from: &FileRef, to: &FileRef) -> bool {
 			doc.file = to.clone();
 		} else if let Ok(rest) = doc.file.path.strip_prefix(&from.path) {
 			doc.file = FileRef { host: to.host, path: to.path.join(rest) };
+		} else {
+			continue;
 		}
+		if doc.text.is_none() && !crate::session::hosts::on_this_machine(from.host) {
+			// A reader and its watch both name the old path. Discard pending
+			// opens too: a late reply must not bind the previous file.
+			rebind.push(doc.id);
+			for b in &mut app.files.handles {
+				if b.doc == Some(doc.id) {
+					b.file.clone_from(&doc.file);
+				}
+			}
+		}
+	}
+	for doc in rebind {
+		app.files.reopen(doc);
 	}
 	// The hub keys buffers by path: rebinding keeps the text (the moved
 	// file's contents are identical) and the edits stay local until a

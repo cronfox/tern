@@ -42,6 +42,12 @@ The Files pane also has Changes and Refs tabs for the repository; see
 On a remote host, **Files: Upload files to remote folder…** and **Files:
 Download to this machine** move files between the host and your computer.
 
+In the native apps, remote audio and video play as they load. Seeking skips
+to the part you want. Hex views read the pages you visit. With an up-to-date
+host, opening an archive shows its directory; choose a file inside to fetch
+that entry. Text larger than 64 MiB opens read-only in pages. For files up
+to 512 MiB, **⋯ › Edit file** loads the full text for editing.
+
 ## File blocks
 
 A file block is an editor. Open one with:

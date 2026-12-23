@@ -436,6 +436,33 @@ impl MediaView {
 		}
 	}
 
+	/// Plays a seekable original stream using the same controls as a local file.
+	pub fn show_stream(
+		&mut self,
+		doc: &mut Document,
+		kind: Kind,
+		source: &Arc<dyn stencil_av::StreamSource>,
+		name: &str,
+		waker: &Wake,
+	) {
+		name.clone_into(&mut self.name);
+		match kind {
+			Kind::Audio => {
+				self.reveal(doc, Shown::Audio);
+				self
+					.ensure_audio(doc, waker)
+					.with(doc, |doc, audio| audio.show_stream(doc, source, name));
+			},
+			Kind::Video => {
+				self.reveal(doc, Shown::Video);
+				self
+					.ensure_video(doc, waker)
+					.with(doc, |doc, video| video.show_stream(doc, source, name));
+			},
+			_ => self.show(doc, Media::NoPreview(kind), name, waker),
+		}
+	}
+
 	/// Mounts or updates the metadata card and clears the previous source.
 	fn show_card(&mut self, doc: &mut Document, icon: AnyIcon, title: &str, detail: &str) {
 		let parent = self.parent;

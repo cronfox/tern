@@ -229,7 +229,12 @@ pub(in crate::view) fn save(app: &mut Tern, id: u64, req: SaveRequest) {
 	let Some(block) = app.session.pane(id).and_then(Pane::file) else {
 		return;
 	};
-	let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) else {
+	let Some(doc) = app
+		.files
+		.doc_of_block(id)
+		.filter(|d| d.text.is_some())
+		.map(|d| d.id)
+	else {
 		return;
 	};
 	if req.ask

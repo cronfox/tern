@@ -146,8 +146,9 @@ struct Pop {
 	/// Its Markdown text being parsed off the UI thread before it shows
 	/// rendered ([`show_text`]).
 	reading: Option<Reading>,
-	/// Keeps a streamed remote audio/video file alive for its player.
-	copy:    Option<file::LocalCopy>,
+	/// The current preview's link generation, for recovery after reconnect.
+	#[cfg(native)]
+	remote:  Option<Arc<crate::files::reader::Reader>>,
 }
 
 /// The mounted editor and its stable source, kept together across hover rows.
@@ -523,7 +524,8 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 		loaded: false,
 		ready: None,
 		reading: None,
-		copy: None,
+		#[cfg(native)]
+		remote: None,
 	});
 	match &target {
 		Target::Url(url) => {
@@ -801,7 +803,8 @@ fn show_row(
 		loaded: false,
 		ready: None,
 		reading: None,
-		copy: None,
+		#[cfg(native)]
+		remote: None,
 	});
 	status(app, Load::Opening, None);
 	// The pane's card coming from another row reads this one's file once
@@ -1057,17 +1060,22 @@ fn present_preview(app: &mut Tern, kind: Kind, size: u64, data: file::PreviewDat
 	};
 	let bytes = match data {
 		file::PreviewData::Bytes(bytes) => bytes,
-		file::PreviewData::Player(copy) => {
-			pop.copy = copy;
-			let path = pop
-				.copy
-				.as_ref()
-				.map_or(file.path.as_path(), file::LocalCopy::path);
+		file::PreviewData::Player => {
 			if let Some(preview) = &pop.preview {
 				preview
 					.handle
-					.with_view(&mut app.ui, |ui, view| view.show_media_path(ui, path));
+					.with_view(&mut app.ui, |ui, view| view.show_media_path(ui, &file.path));
 			}
+			return status(app, Load::Ready, None);
+		},
+		#[cfg(native)]
+		file::PreviewData::Remote(reader) => {
+			if let Some(preview) = &pop.preview {
+				preview
+					.handle
+					.with_view(&mut app.ui, |ui, view| file::show_remote(ui, view, &reader, None));
+			}
+			pop.remote = Some(reader);
 			return status(app, Load::Ready, None);
 		},
 		file::PreviewData::External => {
@@ -1282,6 +1290,17 @@ pub fn tick(app: &mut Tern, window: bool) -> bool {
 		return false;
 	}
 	let _span = tracing::trace_span!("quicklook_tick").entered();
+	#[cfg(native)]
+	if let Some(pop) = app.quicklook.pop.as_mut()
+		&& pop.remote.as_ref().is_some_and(|r| r.stale())
+		&& let Target::File(file, ..) = &pop.target
+		&& app.files.reaches(file.host)
+	{
+		let (file, n) = (file.clone(), pop.n);
+		pop.remote = None;
+		status(app, Load::Opening, None);
+		load(app, n, &file);
+	}
 	take_ready(app);
 	take_read(app);
 	follow_held(app);

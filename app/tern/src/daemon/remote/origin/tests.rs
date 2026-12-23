@@ -1,7 +1,5 @@
 use std::sync::Weak;
 
-use tokio::io::AsyncReadExt as _;
-
 use super::*;
 
 /// A current-thread runtime.
@@ -88,7 +86,7 @@ fn asked(line: &str, headers: &[&str]) -> Result<Asked, Status> {
 		head.push_str("\r\n");
 	}
 	head.push_str("\r\n");
-	parse(head.as_bytes(), root)
+	parse(head.as_bytes(), |target| resolve(target, root))
 }
 
 /// A request names a file under its grant's folder: a folder its
@@ -120,7 +118,8 @@ fn requests_resolve_under_their_grants_folder_alone() {
 #[test]
 fn responses_carry_the_files_type_length_and_range() {
 	let module = asked("GET /tok/app.mjs HTTP/1.1", &[]).expect("asked");
-	assert_eq!(module.hub_range(), 0..u64::MAX);
+	assert_eq!(module.hub_range().start, 0);
+	assert!(module.hub_range().end <= 4 << 20);
 	let head = module.head(1234).expect("a head");
 	assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
 	assert!(head.contains("Content-Type: text/javascript; charset=utf-8\r\n"), "{head}");
@@ -140,6 +139,15 @@ fn responses_carry_the_files_type_length_and_range() {
 	let head = open.head(1234).expect("a head");
 	assert!(head.contains("Content-Range: bytes 1000-1233/1234\r\n"), "{head}");
 	assert_eq!(open.head(10), Err(Status::Range(10)));
+	assert_eq!(part.head(0), Err(Status::Range(0)));
+	let suffix = asked("GET /tok/v.mp4 HTTP/1.1", &["Range: bytes=-9"]).expect("asked");
+	assert_eq!(suffix.hub_range(), 0..0, "learn the size first");
+	assert!(
+		suffix
+			.head(7)
+			.unwrap()
+			.contains("Content-Range: bytes 0-6/7\r\n")
+	);
 	let several = asked("GET /tok/v.mp4 HTTP/1.1", &["Range: bytes=0-1,5-6"]).expect("asked");
 	assert_eq!(several.range, None, "answered whole");
 
@@ -259,10 +267,9 @@ fn the_files_server_streams_what_the_window_reads_from_the_host() {
 		};
 		let window = async {
 			let ask = origin.taken.recv_async().await.expect("an ask");
-			assert_eq!(
-				(ask.path.as_str(), ask.range.clone()),
-				("/home/me/report/app.js", 0..u64::MAX)
-			);
+			assert_eq!(ask.path, "/home/me/report/app.js");
+			assert_eq!(ask.range.start, 0);
+			assert!(ask.range.end >= 19 && ask.range.end <= 4 << 20);
 			assert!(
 				ask.piece(bytes::Bytes::from_static(b"export const a "), 19, false),
 				"the page reads"
@@ -285,5 +292,262 @@ fn the_files_server_streams_what_the_window_reads_from_the_host() {
 		let outside = request(&format!("/{token}/../../.ssh/id_ed25519")).await;
 		assert!(outside.starts_with("HTTP/1.1 403 "), "{outside}");
 		assert!(origin.taken.is_empty(), "nothing asked of the window");
+	});
+}
+
+/// Make the first grant outside any runtime, without ever creating a page
+/// route.
+fn player(rt: &tokio::runtime::Runtime) -> (Arc<Tunnels>, Arc<Origin>, MediaUrl) {
+	let tunnels = Arc::new(Tunnels::default());
+	tunnels.runs_on(rt.handle().clone());
+	tunnels.origins().set_connected(true);
+	let url = Origins::media_url(&tunnels, "/private/cut ?#1.MP4", stencil_thread::Wake::default)
+		.expect("media URL");
+	let origin = tunnels.origin().expect("origin");
+	(tunnels, origin, url)
+}
+
+async fn request(origin: &Origin, method: &str, target: &str, headers: &str) -> TcpStream {
+	let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, origin.port))
+		.await
+		.unwrap();
+	let head =
+		format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{headers}\r\n", origin.port);
+	stream.write_all(head.as_bytes()).await.unwrap();
+	stream
+}
+
+fn target<'a>(origin: &Origin, url: &'a MediaUrl) -> &'a str {
+	url.as_str()
+		.strip_prefix(&format!("http://127.0.0.1:{}", origin.port))
+		.unwrap()
+}
+
+fn run(rt: &tokio::runtime::Runtime, test: impl Future<Output = ()>) {
+	rt.block_on(async {
+		tokio::time::timeout(Duration::from_secs(5), test)
+			.await
+			.unwrap()
+	});
+}
+
+#[test]
+fn media_grants_are_opaque_exact_and_revoked_on_drop_or_reconnect() {
+	let rt = runtime();
+	let (tunnels, origin, url) = player(&rt);
+	let first = target(&origin, &url).to_owned();
+	let again =
+		Origins::media_url(&tunnels, "/private/cut ?#1.MP4", stencil_thread::Wake::default).unwrap();
+	let second = target(&origin, &again);
+	assert_ne!(first, second);
+	assert!(!first.contains("private") && !first.contains("cut"));
+	assert!(first.ends_with(".mp4"));
+	assert_eq!(origin.shown(url.as_str()), None);
+	assert!(!format!("{url:?}").contains(&first));
+	run(&rt, async {
+		for invalid in
+			[format!("{first}/sibling"), format!("{first}?sibling"), format!("{first}/../x")]
+		{
+			let mut stream = request(&origin, "GET", &invalid, "").await;
+			assert!(answer(&mut stream).await.starts_with("HTTP/1.1 403 "));
+		}
+		drop(url);
+		let mut expired = request(&origin, "GET", &first, "").await;
+		assert!(answer(&mut expired).await.starts_with("HTTP/1.1 403 "));
+		assert!(origin.taken.is_empty());
+
+		let mut active = request(&origin, "GET", second, "").await;
+		let pending = origin.taken.recv_async().await.unwrap();
+		tunnels.origins().set_connected(false);
+		assert!(Origins::media_url(&tunnels, "/private/x", stencil_thread::Wake::default).is_err());
+		tunnels.origins().set_connected(true);
+		assert!(answer(&mut active).await.is_empty());
+		assert!(!pending.piece(bytes::Bytes::from_static(b"old data"), 8, true));
+		let mut stale = request(&origin, "GET", second, "").await;
+		assert!(answer(&mut stale).await.starts_with("HTTP/1.1 403 "));
+	});
+}
+
+#[test]
+fn first_media_request_wakes_the_window_and_revoked_asks_are_discarded() {
+	let rt = runtime();
+	let tunnels = Arc::new(Tunnels::default());
+	tunnels.runs_on(rt.handle().clone());
+	tunnels.origins().set_connected(true);
+	let (send, woken) = flume::bounded(1);
+	let url = Origins::media_url(&tunnels, "/music/theme.flac", || {
+		stencil_thread::Wake::new(move || {
+			let _ = send.try_send(());
+		})
+	})
+	.unwrap();
+	let origin = tunnels.origin().unwrap();
+	run(&rt, async {
+		let mut stream = request(&origin, "GET", target(&origin, &url), "").await;
+		woken.recv_async().await.unwrap();
+		drop(url);
+		assert!(tunnels.origins().asks().is_empty());
+		assert!(answer(&mut stream).await.is_empty());
+	});
+}
+
+/// A seek or close after the window registered the fetch but before there
+/// was room on the link must not cause another disk read.
+#[cfg(desktop)]
+#[test]
+fn revoked_and_abandoned_media_windows_leave_the_host_queue_without_dispatch() {
+	use crate::{
+		daemon::{client::recording, wire as daemon},
+		files::client::{FileEvent, Files},
+		session::{file::FileRef, hosts::LOCAL},
+	};
+
+	let rt = runtime();
+	let (_tunnels, origin, url) = player(&rt);
+	let (client, sent) = recording(daemon::VERSION, None);
+	let mut files = Files::new();
+	files.connect(LOCAL, &client);
+	let file = FileRef::local("busy.bin");
+	let first = files.bytes(&file, 0..1);
+	let second = files.bytes(&file, 1..2);
+	run(&rt, async {
+		let abandoned = request(&origin, "GET", target(&origin, &url), "").await;
+		let abandoned_ask = origin.taken.recv_async().await.unwrap();
+		let seek = files.page_bytes(LOCAL, &abandoned_ask);
+		drop(abandoned);
+		while abandoned_ask.wanted() {
+			tokio::task::yield_now().await;
+		}
+		let _stream = request(&origin, "GET", target(&origin, &url), "").await;
+		let revoked_ask = origin.taken.recv_async().await.unwrap();
+		let closed = files.page_bytes(LOCAL, &revoked_ask);
+		let ordinary = files.bytes(&file, 2..3);
+		drop(url);
+
+		client.replay(daemon::Reply::File(wire::Reply::Bytes {
+			id:     first,
+			offset: 0,
+			bytes:  bytes::Bytes::from_static(b"a"),
+			size:   3,
+			last:   true,
+		}));
+		let failed: Vec<_> = files
+			.poll()
+			.filter_map(|event| match event {
+				FileEvent::Failed { ticket, .. } => Some(ticket),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(failed, [seek, closed]);
+		let issued: Vec<_> = sent
+			.lock()
+			.iter()
+			.filter_map(|request| match request {
+				daemon::Request::File(wire::Request::Bytes { id, .. }) => Some(*id),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(issued, [first, second, ordinary]);
+	});
+}
+
+#[test]
+fn media_head_and_seeks_read_only_the_requested_bytes() {
+	let rt = runtime();
+	let (_tunnels, origin, url) = player(&rt);
+	let path = target(&origin, &url);
+	run(&rt, async {
+		let mut probe = request(&origin, "HEAD", path, "").await;
+		let ask = origin.taken.recv_async().await.unwrap();
+		assert_eq!(ask.path, "/private/cut ?#1.MP4");
+		assert_eq!(ask.range, 0..0);
+		assert!(ask.piece(bytes::Bytes::new(), 100, true));
+		let head = answer(&mut probe).await;
+		assert!(head.contains("Content-Length: 100\r\n"));
+		assert!(head.contains("Content-Type: video/mp4\r\n"));
+		assert!(head.ends_with("\r\n\r\n"));
+		for (range, wanted, body) in
+			[("17-20", 17..21, "abcd"), ("97-", 97..100, "xyz"), ("-3", 97..100, "xyz")]
+		{
+			let mut stream = request(&origin, "GET", path, &format!("Range: bytes={range}\r\n")).await;
+			if range.starts_with('-') {
+				let probe = origin.taken.recv_async().await.unwrap();
+				assert_eq!(probe.range, 0..0);
+				assert!(probe.piece(bytes::Bytes::new(), 100, true));
+			}
+			let ask = origin.taken.recv_async().await.unwrap();
+			assert_eq!(ask.range.start, wanted.start);
+			assert_eq!(ask.range.end.min(100), wanted.end);
+			assert!(ask.piece(bytes::Bytes::from_static(body.as_bytes()), 100, true));
+			let response = answer(&mut stream).await;
+			let (head, bytes) = response.split_once("\r\n\r\n").unwrap();
+			assert!(head.starts_with("HTTP/1.1 206 "));
+			assert!(head.contains(&format!(
+				"Content-Range: bytes {}-{}/100",
+				wanted.start,
+				wanted.end - 1
+			)));
+			assert_eq!(bytes, body);
+		}
+	});
+}
+
+#[test]
+fn media_hangup_and_revocation_stop_pending_reads() {
+	let rt = runtime();
+	let (tunnels, origin, url) = player(&rt);
+	run(&rt, async {
+		let stream = request(&origin, "GET", target(&origin, &url), "").await;
+		let pending = origin.taken.recv_async().await.unwrap();
+		drop(stream);
+		while pending.wanted() {
+			tokio::task::yield_now().await;
+		}
+		assert!(!pending.piece(bytes::Bytes::from_static(b"unwanted"), 1 << 32, false));
+		let mut stream = request(&origin, "GET", target(&origin, &url), "").await;
+		let pending = origin.taken.recv_async().await.unwrap();
+		drop(url);
+		assert!(answer(&mut stream).await.is_empty());
+		assert!(!pending.piece(bytes::Bytes::from_static(b"unwanted"), 1 << 32, false));
+		assert!(tunnels.origins().asks().is_empty());
+	});
+}
+
+#[test]
+fn open_ended_get_waits_for_the_player_before_pulling_the_next_window() {
+	let rt = runtime();
+	let (_tunnels, origin, _url) = player(&rt);
+	run(&rt, async {
+		let asked = asked("GET /tok/v.mp4 HTTP/1.1", &["Range: bytes=5-"]).unwrap();
+		let (mut player, mut writer) = tokio::io::duplex(512);
+		let work = async {
+			stream_file(&mut writer, &origin, &asked, None).await;
+			drop(writer);
+		};
+		let slow = async {
+			let ask = origin.taken.recv_async().await.unwrap();
+			assert_eq!(ask.range.start, 5);
+			assert!(ask.range.end <= 5 + (4 << 20));
+			let size = ask.range.end + 3;
+			let len = usize::try_from(ask.range.end - 5).unwrap();
+			assert!(ask.piece(bytes::Bytes::from(vec![b'x'; len]), size, true));
+			let mut first = [0; 512];
+			player.read_exact(&mut first).await.unwrap();
+			assert!(origin.taken.is_empty(), "paused player must not queue more host reads");
+			let first = std::str::from_utf8(&first).unwrap();
+			let (head, body) = first.split_once("\r\n\r\n").unwrap();
+			assert!(head.contains(&format!("Content-Length: {}", size - 5)));
+			let mut rest = vec![0; len - body.len()];
+			player.read_exact(&mut rest).await.unwrap();
+			assert!(rest.iter().all(|&b| b == b'x'));
+			let next = origin.taken.recv_async().await.unwrap();
+			assert_eq!(next.range, ask.range.end..size);
+			assert!(next.piece(bytes::Bytes::from_static(b"end"), size, true));
+			let mut tail = Vec::new();
+			player.read_to_end(&mut tail).await.unwrap();
+			assert_eq!(tail, b"end");
+			assert!(origin.taken.is_empty());
+		};
+		tokio::join!(work, slow);
 	});
 }

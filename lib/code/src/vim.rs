@@ -7,15 +7,16 @@
 //! exposes live mode/pending/macro status in [`CodeView::facts`].
 
 use stencil_kit::caret::CaretShape;
-use stencil_textbuf::{EditKind, Transaction};
+use stencil_textbuf::{EditKind, Transaction, search::Query};
 use stencil_ui::{Key, KeyPress, Keymap, NodeId, Tag, ui};
 use stencil_vim::{
-	CaretKind, CommentTokens, ExCommand, HostAction, KeyStroke, ScrollCmd, VimContext, VimKey,
-	VimMode, VimMods, VimOption, VimState, VimStatus,
+	CaretKind, CommentTokens, ExCommand, HostAction, KeyStroke, PageMotion, ScrollCmd, SearchDir,
+	VimContext, VimKey, VimMode, VimMods, VimOption, VimState, VimStatus, motion,
 };
 
 use crate::{
 	CodeAction, CodePolicy, CodeView, Document, WrapMode, comments, eol_str, host,
+	paged::{Landing, PageTarget},
 	settings::LineNumberMode,
 };
 
@@ -27,6 +28,13 @@ struct VimBar {
 	msg:    NodeId,
 }
 
+/// A motion awaiting a host result. Only original-file coordinates survive a
+/// window replacement; Vim's ordinary marks and selections use local bytes.
+struct VimPage {
+	motion: PageMotion,
+	anchor: Option<u64>,
+}
+
 /// Per-view Vim controller stored on [`CodeView`].
 pub(crate) struct VimController {
 	/// Whether Vim modal editing is active on this view.
@@ -35,11 +43,12 @@ pub(crate) struct VimController {
 	pub(crate) state:   VimState,
 	/// Slim bottom glass command bar, mounted lazily when Vim is enabled.
 	bar:                Option<VimBar>,
+	page:               Option<VimPage>,
 }
 
 impl Default for VimController {
 	fn default() -> Self {
-		Self { enabled: false, state: VimState::new(), bar: None }
+		Self { enabled: false, state: VimState::new(), bar: None, page: None }
 	}
 }
 
@@ -51,6 +60,7 @@ impl CodeView {
 		}
 		self.vim.enabled = on;
 		self.vim.state.reset_to_normal();
+		self.cancel_vim_page();
 		if on {
 			self.ensure_vim_bar(ui);
 		} else {
@@ -196,7 +206,112 @@ impl CodeView {
 			first_line: self.scroll.anchor.line,
 			visible_lines,
 			clipboard,
+			paged: self.pages.is_some(),
 		}
+	}
+
+	fn request_vim_page(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &Document,
+		motion: PageMotion,
+		repeat: bool,
+	) {
+		// A burst of `n` keys on a slow link advances from each result,
+		// rather than restarting every search at the original cursor.
+		if repeat
+			&& let PageMotion::Search { dir, count } = motion
+			&& let Some(VimPage { motion: PageMotion::Search { dir: pending, count: left }, .. }) =
+				&mut self.vim.page
+			&& *pending == dir
+		{
+			*left = left.saturating_add(count);
+			return;
+		}
+		let visual = self.vim.state.visual_span();
+		let anchor = visual.map(|(a, _)| self.absolute_byte(doc, a));
+		self.vim.page = Some(VimPage { motion, anchor });
+		match motion {
+			PageMotion::Line(line) => {
+				self.pages.as_mut().expect("paged document").target = Some(match line {
+					None => PageTarget::Jump(u64::MAX),
+					Some(1) => PageTarget::Jump(0),
+					Some(n) => PageTarget::Goto((n - 1) as u64, 0),
+				});
+			},
+			PageMotion::Search { dir, .. } => {
+				let at = visual.map_or(self.primary_head(), |(_, head)| head);
+				self.request_vim_match(ui, doc, dir, at);
+			},
+		}
+	}
+
+	fn request_vim_match(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &Document,
+		dir: SearchDir,
+		at: usize,
+	) {
+		let search = self.vim.state.search();
+		let query = Query {
+			pattern: search.pattern.clone(),
+			case:    true,
+			word:    search.whole_word,
+			regex:   !search.whole_word,
+			within:  None,
+		};
+		if !self.paged_find(ui, doc, query, dir == SearchDir::Backward, at) {
+			self.vim_page_not_found(ui);
+		}
+	}
+
+	/// Ordinary Find and Go To requests supersede any unfinished Vim motion.
+	pub(crate) fn cancel_vim_page(&mut self) {
+		self.vim.page = None;
+	}
+
+	pub(crate) fn vim_page_not_found(&mut self, ui: &mut stencil_ui::Document) {
+		if let Some(VimPage { motion: PageMotion::Search { .. }, .. }) = self.vim.page.take() {
+			self.vim.state.search_not_found();
+			self.sync_vim_chrome(ui);
+		}
+	}
+
+	/// Vim lands on a line's first non-blank or the start of a match, not
+	/// on the raw EOF byte or the ordinary Find bar's selected range.
+	pub(crate) fn vim_page_landed(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &Document,
+		landing: Landing,
+		at: usize,
+	) {
+		if landing == Landing::Scroll {
+			return;
+		}
+		let Some(mut page) = self.vim.page.take() else {
+			return;
+		};
+		let head = match (landing, &mut page.motion) {
+			(Landing::Jump, PageMotion::Line(_)) => {
+				motion::first_non_blank(&doc.text, doc.text.byte_to_line(at))
+			},
+			(Landing::Find, PageMotion::Search { dir, count }) => {
+				if *count > 1 {
+					*count -= 1;
+					let dir = *dir;
+					self.vim.page = Some(page);
+					self.request_vim_match(ui, doc, dir, at);
+					return;
+				}
+				at
+			},
+			_ => return,
+		};
+		let anchor = page.anchor.map(|a| self.local_byte(doc, a));
+		let sels = self.vim.state.land_motion(&doc.text, head, anchor);
+		self.set_selections(ui, doc, sels);
 	}
 
 	/// Applies a Vim viewport scroll directive (`zz`, `zt`, `zb`, `⌃D`, `⌃U`,
@@ -328,6 +443,12 @@ pub(crate) fn handle_keydown(
 		}
 
 		view.catch_up(doc);
+		if stroke.is_cancel()
+			&& matches!(view.vim.page, Some(VimPage { motion: PageMotion::Search { .. }, .. }))
+		{
+			view.cancel_vim_page();
+			view.pages.as_mut().expect("paged document").target = Some(PageTarget::Cancel);
+		}
 		let ctx = view.vim_context(doc, clipboard);
 		let before_sels = view.sels.clone();
 		let out = view
@@ -384,6 +505,9 @@ pub(crate) fn handle_keydown(
 				},
 				ExCommand::SetOption(VimOption::RelativeNumber(_)) => {},
 				ExCommand::NoHlSearch => {
+					if view.pages.is_some() {
+						view.mark_matches(ui, doc, None, None);
+					}
 					ui.mark_paint(view.nodes.text);
 				},
 				other => {
@@ -398,6 +522,15 @@ pub(crate) fn handle_keydown(
 				HostAction::Redo(n) => Post::Redo(n),
 				HostAction::JumpBack => Post::JumpBack,
 				HostAction::JumpForward => Post::JumpForward,
+				HostAction::Page(motion) => {
+					view.request_vim_page(
+						ui,
+						doc,
+						motion,
+						matches!(stroke.plain_char(), Some('n' | 'N')),
+					);
+					Post::None
+				},
 			};
 		}
 
@@ -454,4 +587,141 @@ pub(crate) fn handle_keydown(
 		ui.emit(root, CodeAction::VimEx(cmd));
 	}
 	true
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{cell::RefCell, rc::Rc};
+
+	use stencil_textbuf::Rope;
+	use stencil_thread::Wake;
+	use stencil_ui::{Document as Ui, Key, KeyPress, Modifiers};
+
+	use crate::{
+		CodeHandle, Document, FileMeta, Kind, Layout,
+		paged::{Landing, PageTarget, TextPage},
+	};
+
+	fn page(offset: u64, text: &str, focus: std::ops::Range<usize>) -> TextPage {
+		TextPage {
+			offset,
+			size: 1_000_000,
+			text: Rope::from(text),
+			first_line: None,
+			first_column: 0,
+			utf16: false,
+			focus,
+		}
+	}
+
+	fn mounted() -> (Ui, CodeHandle) {
+		let mut ui = Ui::new();
+		stencil_kit::install(&mut ui, &[&stencil_theme_geist::GEIST]);
+		stencil_kit::add_sheets(&mut ui, &[stencil_highlight::SHEET, crate::SHEET]);
+		<stencil_highlight::Highlight as stencil_ui::Plugin>::register();
+		ui.set_viewport(400.0, 200.0, 1.0);
+		let mut meta = FileMeta::new("log", Kind::Code, 1_000_000, Default::default(), false);
+		meta.read_only = Some("log".into());
+		let doc = Document::new(Rope::default(), meta, &Wake::new(|| {}));
+		let body = ui.body();
+		let code = CodeHandle::mount(&mut ui, body, Rc::new(RefCell::new(doc)), Layout::Block);
+		ui.update(0.0);
+		code.tick(&mut ui, 0.0, true);
+		code.with(&mut ui, |ui, view, doc| {
+			view.set_vim_mode(ui, true);
+			view.begin_pages(ui, 1_000_000);
+			view.install_page(ui, doc, Landing::Jump, page(90_000, "βeta\nhere\n", 0..0));
+		});
+		(ui, code)
+	}
+
+	fn keys(ui: &mut Ui, code: CodeHandle, keys: &str) -> PageTarget {
+		for c in keys.chars() {
+			let key = if c == '\n' { Key::Enter } else { Key::Char(c) };
+			let press = KeyPress::new(key, Modifiers::default());
+			assert!(super::handle_keydown(ui, code.root(), &press));
+		}
+		code
+			.with(ui, |_, view, _| view.take_page_target())
+			.flatten()
+			.expect("global destination")
+	}
+
+	#[test]
+	fn paged_vim_reveals_the_requested_line_and_restores_visual_mode() {
+		let (mut ui, code) = mounted();
+		assert!(matches!(keys(&mut ui, code, "G"), PageTarget::Jump(u64::MAX)));
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Jump, page(999_992, "x\n  tail", 8..8));
+			assert_eq!(view.primary_head(), 4);
+		});
+		assert!(matches!(keys(&mut ui, code, "310000gg"), PageTarget::Goto(309_999, 0)));
+		assert!(matches!(keys(&mut ui, code, "vgg"), PageTarget::Jump(0)));
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Jump, page(0, "  top\nmore", 0..0));
+			assert_eq!(view.selections().primary().range(), 2..10);
+		});
+	}
+
+	#[test]
+	fn paged_vim_queues_repeats_during_a_read_and_esc_cancels_them() {
+		let (mut ui, code) = mounted();
+		assert!(matches!(keys(&mut ui, code, "?word\nnn"), PageTarget::Find { back: true, .. }));
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Find, page(76_000, "a word", 2..6));
+			assert!(matches!(
+				view.take_page_target(),
+				Some(PageTarget::Find { from: 76_002, back: true, .. })
+			));
+		});
+		let esc = KeyPress::new(Key::Escape, Modifiers::default());
+		assert!(super::handle_keydown(&mut ui, code.root(), &esc));
+		code.with(&mut ui, |ui, view, doc| {
+			assert!(matches!(view.take_page_target(), Some(PageTarget::Cancel)));
+			view.page_not_found(ui, doc);
+			assert!(!view.vim_status().unwrap().is_error);
+		});
+	}
+
+	#[test]
+	fn paged_vim_repeats_from_the_remote_match_and_reports_only_real_misses() {
+		let (mut ui, code) = mounted();
+		let PageTarget::Find { query, from, back } = keys(&mut ui, code, "/ERR.1\n") else {
+			panic!("expected find");
+		};
+		assert_eq!(from, 90_002);
+		assert!(!back);
+		assert_eq!(query.pattern, "ERR.1");
+		assert!(query.regex && query.case && !query.word && query.within.is_none());
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Find, page(800_000, "x ERR01", 2..7));
+			assert_eq!(view.primary_head(), 2);
+		});
+		assert!(matches!(keys(&mut ui, code, "2N"), PageTarget::Find {
+			from: 800_002,
+			back: true,
+			..
+		}));
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Find, page(540_000, "ERR91", 0..5));
+			assert!(matches!(
+				view.take_page_target(),
+				Some(PageTarget::Find { from: 540_000, back: true, .. })
+			));
+			view.install_page(ui, doc, Landing::Find, page(190_000, " ERR31", 1..6));
+			assert_eq!(view.primary_head(), 1);
+		});
+		assert!(matches!(keys(&mut ui, code, "n"), PageTarget::Find {
+			from: 190_002,
+			back: false,
+			..
+		}));
+		code.with(&mut ui, |ui, view, doc| {
+			assert!(!view.vim_status().unwrap().is_error);
+			view.page_not_found(ui, doc);
+			let status = view.vim_status().unwrap();
+			assert!(status.is_error);
+			assert!(status.message.unwrap().contains("ERR.1"));
+		});
+	}
 }

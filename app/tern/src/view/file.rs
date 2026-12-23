@@ -227,9 +227,7 @@ pub use events::{hold_loads, poll};
 #[cfg(desktop)]
 pub(crate) use fetch::fetch_download;
 use fetch::*;
-pub(crate) use fetch::{
-	cancel_fetches, fetch_asset, inspect, read_through, stream_copy, worker_io,
-};
+pub(crate) use fetch::{cancel_fetches, fetch_asset, inspect, read_through, worker_io};
 pub(super) use fetch::{
 	end_search, end_workspace_symbols, read_profile, replace, search, search_with_options,
 	workspace_symbols,
@@ -661,8 +659,9 @@ pub(crate) enum ReadOwner {
 pub(crate) enum ReadFrom {
 	/// The file itself, on this machine's disk.
 	Disk,
-	/// A [`LocalCopy`]: the file is on another host, or it is a revision of
-	/// it.
+	/// Original bytes requested from the file's host, as needed.
+	Remote,
+	/// An immutable Git revision, already supplied as a blob.
 	Copy,
 	/// Nowhere: the web client has no reader for the host's files, nor files
 	/// of its own to copy them to (`std::env::temp_dir` panics there).
@@ -681,31 +680,31 @@ impl ReadFrom {
 	const fn of(host: crate::session::hosts::HostId, revision: bool, browser: bool) -> Self {
 		if browser {
 			Self::Nowhere
-		} else if host == crate::session::hosts::LOCAL && !revision {
+		} else if revision {
+			Self::Copy
+		} else if host == crate::session::hosts::LOCAL {
 			Self::Disk
 		} else {
-			Self::Copy
+			Self::Remote
+		}
+	}
+
+	/// The platform's file-only player is not usable across machines.
+	/// Give its media containers (WMV or unrecognized ISO BMFF) to the
+	/// native player's streaming backends instead.
+	pub(super) fn sniff(self, path: &Path, head: &[u8]) -> Kind {
+		match (self, stencil_editor::sniff(path, head)) {
+			(Self::Remote, Kind::External) => Kind::Video,
+			(_, kind) => kind,
 		}
 	}
 }
 
-/// A file's copy on this machine for the platform's reader or player
-/// (`stencil_editor::Media::External` needs a local path): a remote file
-/// streamed down, or a git revision's bytes. It lives in this session's
-/// temporary directory under its owner's key (a document, a media viewer)
-/// and is removed when dropped.
+/// A Git revision or extracted attachment in the session's temporary
+/// directory. Removed when dropped; live remote files never need a copy.
 pub(crate) struct LocalCopy(std::path::PathBuf);
 
 impl LocalCopy {
-	/// A new, empty copy named after `file`'s name, for owner `key`.
-	fn create(key: u64, file: &FileRef) -> std::io::Result<(std::fs::File, Self)> {
-		let name = file
-			.path
-			.file_name()
-			.map_or_else(|| std::ffi::OsString::from("file"), ToOwned::to_owned);
-		Self::open(key, &name)
-	}
-
 	/// A copy of `bytes` named `name` (its extension tells the reader the
 	/// format), for owner `key`.
 	pub(crate) fn write(key: u64, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<Self> {
@@ -865,88 +864,89 @@ enum Leave {
 /// One open file.
 struct Doc {
 	/// The client's id for it.
-	id:          u64,
+	id:              u64,
 	/// The file.
-	file:        FileRef,
+	file:            FileRef,
 	/// What it is (from the extension until its bytes say): the one
 	/// decision every block showing it follows
 	/// ([`follow_kinds`](bind::follow_kinds)).
-	kind:        Kind,
+	kind:            Kind,
 	/// Its text, for text kinds once the hub sent its metadata.
-	text:        Option<Rc<RefCell<Document>>>,
+	text:            Option<Rc<RefCell<Document>>>,
 	/// Inspected prefix when the native reader or hex pager holds the file,
 	/// not its bytes. Sibling blocks can route immediately from the same head.
-	head:        Option<Arc<[u8]>>,
+	head:            Option<Arc<[u8]>>,
 	/// Its bytes, for binary kinds once they arrived.
-	bytes:       Option<Arc<[u8]>>,
+	bytes:           Option<Arc<[u8]>>,
 	/// Its file paged from disk for the hex view (a binary or a text past
 	/// the text limit on this machine: never read whole).
-	pages:       Option<Arc<dyn stencil_editor::ByteSource>>,
-	/// Bytes arriving for binary kinds (ticket, buffer).
-	fetch:       Option<(u64, Vec<u8>)>,
-	/// The local copy of a remote External file, once it arrived.
-	local:       Option<LocalCopy>,
+	pages:           Option<Arc<dyn stencil_editor::ByteSource>>,
+	/// The live remote file, shared by all views and alternate modes.
+	#[cfg(native)]
+	remote:          Option<Arc<crate::files::reader::Reader>>,
+	/// Coalesce incoming changes without starving a continuously growing log.
+	refresh_pending: bool,
 	/// Where the load stands.
-	load:        Load,
+	load:            Load,
 	/// The file on disk as last seen (`None`: new or removed).
-	disk:        Option<wire::Disk>,
+	disk:            Option<wire::Disk>,
 	/// The path did not exist: the first save creates it.
-	new_file:    bool,
+	new_file:        bool,
 	/// Why edits are refused.
-	read_only:   Option<String>,
+	read_only:       Option<String>,
 	/// The disk bar.
-	bar:         Bar,
+	bar:             Bar,
 	/// Unsaved text came from a hot-exit journal.
-	restored:    bool,
+	restored:        bool,
 	/// Reloaded from disk at this time (the quiet chip).
-	updated:     Option<f64>,
+	updated:         Option<f64>,
 	/// A save started at this time.
-	saving:      Option<f64>,
+	saving:          Option<f64>,
 	/// The last save that left nothing unsaved finished at this time (the
 	/// phone's `✓ Saved` under the title).
-	saved:       Option<f64>,
+	saved:           Option<f64>,
 	/// How many undo steps the text held at that save (the edits since
 	/// count from it).
-	saved_undo:  usize,
+	saved_undo:      usize,
 	/// The last save failed (the block shows why, with the fix).
-	save_failed: Option<SaveFailed>,
+	save_failed:     Option<SaveFailed>,
 	/// Blocks leaving once this save finishes.
-	leaving:     Vec<(u64, Leave)>,
+	leaving:         Vec<(u64, Leave)>,
 	/// The user kept their text over this disk version (its hash): the next
 	/// save overwrites it without asking.
-	over:        Option<u64>,
+	over:            Option<u64>,
 	/// The file's size.
-	size:        u64,
+	size:            u64,
 	/// Modification time (ns since the epoch).
-	mtime:       Option<i64>,
+	mtime:           Option<i64>,
 	/// The text version a note's title was taken from.
-	titled:      Option<u64>,
+	titled:          Option<u64>,
 	/// Its stored versions in its repository (the inline git diff).
-	git:         Option<stencil_code::git::Bases>,
+	git:             Option<stencil_code::git::Bases>,
 	/// The hub said what they are (none, too).
-	git_known:   bool,
+	git_known:       bool,
 	/// Stages sent and not answered.
-	staging:     u32,
+	staging:         u32,
 	/// This window changed the text since it was last saved: what
 	/// auto-save may write (another window's edits are its own to save).
-	edited:      bool,
+	edited:          bool,
 	/// When the auto-save delay runs out ([`AutoSave::AfterDelay`]).
-	auto_at:     Option<f64>,
+	auto_at:         Option<f64>,
 	/// The save in flight is an auto-save: a disk change it runs into
 	/// raises the conflict bar instead of asking.
-	auto:        bool,
+	auto:            bool,
 	/// Bumped as [`DocState::disk_seq`] says.
-	disk_seq:    u64,
+	disk_seq:        u64,
 	/// Why the hub could not open it ([`DocState::failed`]).
-	error:       Option<wire::Error>,
+	error:           Option<wire::Error>,
 	/// Who asked each save in flight, oldest first: a block (`None`), or
 	/// a handle and whether the file was missing then.
-	savers:      std::collections::VecDeque<Option<(DocHandle, bool)>>,
+	savers:          std::collections::VecDeque<Option<(DocHandle, bool)>>,
 	/// A binary's file on disk as its watch last told ([`watched`]).
-	seen:        Option<Result<wire::Stat, wire::Error>>,
+	seen:            Option<Result<wire::Stat, wire::Error>>,
 	/// This window's text when its hub reopened the file, until the fresh
 	/// text has loaded ([`reopened`]).
-	mine:        Option<Mine>,
+	mine:            Option<Mine>,
 }
 
 /// A document's text when its hub lost the buffer and reopened the file
@@ -963,6 +963,23 @@ struct Mine {
 }
 
 impl Doc {
+	fn paged_text(&self) -> bool {
+		#[cfg(native)]
+		{
+			self.kind == Kind::Code && self.remote.is_some()
+		}
+		#[cfg(wasm)]
+		{
+			false
+		}
+	}
+
+	fn can_load_for_edit(&self) -> bool {
+		self.paged_text()
+			&& self.size <= stencil_code::limits::EDITABLE
+			&& !matches!(&self.seen, Some(Ok(stat)) if stat.read_only)
+	}
+
 	/// Its stored git versions as a hover card takes them ([`peeked`]).
 	fn peek_git(&self) -> PeekGit {
 		if self.git_known {
@@ -982,8 +999,9 @@ impl Doc {
 			head: None,
 			bytes: None,
 			pages: None,
-			fetch: None,
-			local: None,
+			#[cfg(native)]
+			remote: None,
+			refresh_pending: false,
 			load: Load::Opening,
 			disk: None,
 			new_file: false,
@@ -1012,6 +1030,51 @@ impl Doc {
 			seen: None,
 			mine: None,
 		}
+	}
+}
+
+#[cfg(native)]
+impl Files {
+	/// Keeps all reads of a live view on its owning host.
+	pub(super) fn remote_reader(
+		&self,
+		file: &FileRef,
+		size: u64,
+		head: Arc<[u8]>,
+	) -> Result<Arc<crate::files::reader::Reader>, wire::Error> {
+		self.client.reader(file, size, head).ok_or_else(|| {
+			wire::Error::Io(
+				stencil_i18n::tr!("cli.files_client.the_host_is_not_connected").into_owned(),
+			)
+		})
+	}
+}
+
+/// A mode change reuses the source, not an in-memory snapshot of the file.
+#[cfg(native)]
+pub(super) fn show_remote(
+	ui: &mut UiDocument,
+	view: &mut FileView,
+	reader: &Arc<crate::files::reader::Reader>,
+	goto: Option<(u32, u32)>,
+) {
+	match view.mode() {
+		Mode::Audio | Mode::Video => {
+			let source: Arc<dyn stencil_av::StreamSource> = reader.clone();
+			view.show_media_stream(ui, &source);
+		},
+		Mode::Archive => {
+			let source: Arc<dyn stencil_editor::archive_view::ArchiveSource> = reader.clone();
+			view.show_archive_source(ui, &source);
+		},
+		Mode::Text | Mode::Source => {
+			let source: Arc<dyn stencil_editor::file::TextSource> = reader.clone();
+			view.show_text_pages(ui, &source, goto);
+		},
+		_ => {
+			let source: Arc<dyn stencil_editor::ByteSource> = reader.clone();
+			view.show_pages(ui, &source);
+		},
 	}
 }
 
@@ -1059,6 +1122,21 @@ impl Files {
 	/// can succeed.
 	pub(crate) fn reaches(&self, host: HostId) -> bool {
 		self.client.reaches(host)
+	}
+
+	/// Remote pages do not have a mutable file-hub replica.
+	pub(super) fn paged(&self, id: u64) -> bool {
+		#[cfg(native)]
+		{
+			self
+				.doc_of_block(id)
+				.is_some_and(|doc| doc.remote.is_some())
+		}
+		#[cfg(wasm)]
+		{
+			let _ = id;
+			false
+		}
 	}
 
 	/// Whether host `host`'s hub is linked ([`link_hosts`](bind::link_hosts)):
@@ -1230,6 +1308,10 @@ impl Files {
 	/// their file afresh ([`bind_blocks`](bind::bind_blocks)).
 	fn reopen(&mut self, doc: u64) {
 		self.retain_docs(|d| d.id != doc);
+		self.drop_closed_reads();
+		if self.peeked == Some(doc) {
+			self.peeked = None;
+		}
 		self.client.close(doc);
 		self.lsp.forget_doc(doc);
 		self.retain_blocks(|s| s.doc != doc);
@@ -1240,9 +1322,34 @@ impl Files {
 		}
 	}
 
+	/// Promote a read-only viewer to the single full replica shared by
+	/// editors and document consumers. A new ticket retires the old watch.
+	fn load_replica(&mut self, doc: u64) {
+		let Some(file) = self.doc(doc).map(|d| d.file.clone()) else {
+			return;
+		};
+		self.reopen(doc);
+		let ticket = self.client.open(&file, false);
+		self.push_doc(Doc::new(ticket, file, Kind::Code));
+	}
+
 	/// Binds every handle whose host's hub is linked to its file's document,
 	/// opening it as needed.
 	fn bind_handles(&mut self) {
+		// A handle may arrive before or after the hub identified a large
+		// text. Unlike a viewer it needs an actual document, not a page.
+		for i in 0..self.handles.len() {
+			let b = &self.handles[i];
+			let bound = match b.doc {
+				Some(id) => self.doc(id),
+				None => self.doc_of(&b.file),
+			};
+			if let Some(d) =
+				bound.filter(|d| d.paged_text() && d.size <= stencil_code::limits::EDITABLE)
+			{
+				self.load_replica(d.id);
+			}
+		}
 		let Self { client, linked, docs, doc_index, handles, .. } = self;
 		let waiting = handles
 			.iter_mut()
@@ -1293,9 +1400,13 @@ impl Files {
 		let docs = &self.doc_index;
 		let live =
 			|owner: ReadOwner| !matches!(owner, ReadOwner::Document(id) if !docs.contains_key(&id));
-		self
-			.fetches
-			.retain(|f| !matches!(f.what, Fetching::Read(owner, _) if !live(owner)));
+		self.fetches.retain(|f| {
+			if matches!(f.what, Fetching::Read(owner, _) if !live(owner)) {
+				self.client.cancel_bytes(f.ticket);
+				return false;
+			}
+			true
+		});
 		self.io.retain(|(owner, _)| live(*owner));
 	}
 

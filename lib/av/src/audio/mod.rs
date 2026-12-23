@@ -24,9 +24,20 @@ pub use self::{
 	probe::{AudioInfo, AudioMetadata, extract_waveform, probe_audio},
 };
 use crate::{
+	StreamReader,
 	error::{AvError, Result},
 	source::MediaSource,
 };
+
+impl SymphoniaSource for StreamReader {
+	fn is_seekable(&self) -> bool {
+		true
+	}
+
+	fn byte_len(&self) -> Option<u64> {
+		Some(self.len())
+	}
+}
 
 /// Builds a `symphonia` [`CodecRegistry`] with every enabled built-in audio
 /// decoder plus [`OpusDecoder`] from `symphonia-opus`.
@@ -49,6 +60,7 @@ pub fn open_media_source_stream(
 	let boxed: Box<dyn SymphoniaSource> = match source {
 		MediaSource::Path(path) => Box::new(File::open(path)?),
 		MediaSource::Bytes { data, .. } => Box::new(Cursor::new(Arc::clone(data))),
+		MediaSource::Stream { source, .. } => Box::new(StreamReader::new(Arc::clone(source))),
 	};
 	let mut hint = Hint::new();
 	if let Some(ext) = source.extension() {
@@ -63,6 +75,7 @@ fn source_byte_len(source: &MediaSource) -> Option<u64> {
 	match source {
 		MediaSource::Path(path) => std::fs::metadata(path).ok().map(|meta| meta.len()),
 		MediaSource::Bytes { data, .. } => Some(data.len() as u64),
+		MediaSource::Stream { source, .. } => Some(source.len()),
 	}
 }
 

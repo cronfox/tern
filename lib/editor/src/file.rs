@@ -39,6 +39,7 @@ mod disk;
 mod fit;
 mod location;
 mod merge;
+mod paged;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -50,6 +51,7 @@ use location::{close_location, location_key};
 pub use location::{
 	drive_path, fragment_position, has_scheme, location_target, path_link, split_position,
 };
+pub use paged::{PageTarget, TextPage, TextSource};
 use stencil_code::{
 	Anchor, BlameEntry, CodeHandle, CodeView, Document, Kind, Layout as CodeLayout, LineNumberMode,
 	MenuContext, Mode, OpenTarget, WhitespaceMode, WrapMode, git, work,
@@ -491,6 +493,8 @@ struct Views {
 
 /// What the views were last fed: document versions, bytes and a pending anchor.
 struct Fed {
+	/// Reader, in-flight window and line lookup of a read-only text.
+	paged:          Option<paged::Paged>,
 	/// The document version the model view shows (a text model).
 	model_seen:     Option<u64>,
 	/// The document version the document view shows (a text document such as
@@ -821,6 +825,7 @@ impl FileView {
 				data:     None,
 			},
 			fed: Fed {
+				paged:          None,
 				model_seen:     None,
 				doc_seen:       None,
 				binary:         false,
@@ -1735,8 +1740,15 @@ impl FileView {
 	pub fn text_selection(&self, ui: &UiDocument) -> Option<(stencil_textbuf::Selection, usize)> {
 		match self.mode {
 			Mode::Text | Mode::Source => {
-				let selections = self.code()?.view(ui)?.selections();
-				Some((selections.primary(), selections.len()))
+				let code = self.code()?.view(ui)?;
+				let selections = code.selections();
+				let primary = if let Some(page) = &self.fed.paged {
+					let doc = page.doc.try_borrow().ok()?;
+					code.page_selection(&doc)
+				} else {
+					selections.primary()
+				};
+				Some((primary, selections.len()))
 			},
 			Mode::Rendered => Some((self.markdown()?.view(ui)?.selection(), 1)),
 			_ => None,
@@ -2542,7 +2554,7 @@ impl FileView {
 			&& self.mode != Mode::Hex
 			&& !(self.kind == Kind::Markup && self.fed.binary))
 			|| (self.kind == Kind::Model && self.mode == Mode::Text);
-		if text {
+		if text && self.fed.paged.is_none() {
 			rows.push(MenuEntry::new(tr!("file_actions.save"), FileAction::Save));
 			rows.push(MenuEntry::new(tr!("file_actions.save_as"), FileAction::SaveAs));
 			// Only when there is something to revert: unsaved edits, or a

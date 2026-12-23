@@ -47,12 +47,28 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 		return;
 	};
 	d.size = size;
-	d.head = None;
-	d.load = Load::Loading { done: 0, total: size };
+	if !d.paged_text() {
+		d.head = None;
+		d.load = Load::Loading { done: 0, total: size };
+	}
 	let file = d.file.clone();
+	#[cfg(native)]
+	let supports_views = app.files.client.supports_views(file.host);
 	let owner = ReadOwner::Document(id);
+	let refresh = app
+		.files
+		.doc(id)
+		.and_then(|d| d.refresh_pending.then(|| d.seen.clone()));
 	cancel_reads(app, owner);
 	inspect(app, owner, &file, move |app, read| {
+		if let Some(previous) = refresh
+			&& let Some(d) = app.files.doc_mut(id)
+		{
+			d.refresh_pending = false;
+			if previous != d.seen {
+				schedule_refresh(app, id);
+			}
+		}
 		let Some(d) = app.files.doc_mut(id) else {
 			return;
 		};
@@ -64,31 +80,89 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 			},
 		};
 		let file = d.file.clone();
-		if changed && !large && !crate::files::requires_bytes(&file.path, &head) {
+		let from = ReadFrom::here(file.host, false);
+		let paged = from == ReadFrom::Remote && size > stencil_code::limits::FULL;
+		if changed
+			&& !paged
+			&& size <= stencil_code::limits::TEXT
+			&& !crate::files::requires_bytes(&file.path, &head)
+		{
 			// A watched binary was replaced by editable text: let its hub own
 			// the buffer and deliver normalized chunks and git versions.
 			app.files.reopen(id);
 			return;
 		}
-		let kind = stencil_editor::sniff(&file.path, &head);
-		let from = ReadFrom::here(file.host, false);
+		let kind = from.sniff(&file.path, &head);
 		d.size = size;
 		d.bytes = None;
 		d.pages = None;
-		d.local = None;
+		d.read_only = None;
+		#[cfg(native)]
+		{
+			d.remote = None;
+			if from == ReadFrom::Remote {
+				let view = match kind {
+					Kind::Archive if !paged && !supports_views => None,
+					Kind::Video | Kind::Audio | Kind::Archive | Kind::Hex | Kind::Unsupported => {
+						Some(kind)
+					},
+					_ if paged && kind.is_text() && !stencil_filetype::sniff_binary(&head) => {
+						Some(Kind::Code)
+					},
+					_ if size > stencil_code::limits::TEXT
+						|| (kind.is_text() && kind != Kind::Markup) =>
+					{
+						Some(Kind::Hex)
+					},
+					_ => None,
+				};
+				if let Some(view) = view {
+					let head: Arc<[u8]> = head.into();
+					let reader = app.files.remote_reader(&file, size, Arc::clone(&head));
+					let Some(d) = app.files.doc_mut(id) else {
+						return;
+					};
+					let reader = match reader {
+						Ok(reader) => reader,
+						Err(error) => {
+							d.load = Load::Failed(failure(&error));
+							return;
+						},
+					};
+					if matches!(view, Kind::Code | Kind::Archive) && !reader.supports_queries() {
+						// Older hosts already implement byte ranges. Even though
+						// the specialized view needs an update, hex remains usable.
+						d.kind = Kind::Hex;
+						d.read_only =
+							Some(stencil_i18n::tr!("phone.hosts.update_tern_there").into_owned());
+					} else {
+						d.kind = view;
+					}
+					if d.kind == Kind::Code {
+						d.read_only = stencil_code::limits::Tier::Paged
+							.reason()
+							.map(Cow::into_owned);
+					}
+					d.head = Some(head);
+					d.remote = Some(reader);
+					d.load = Load::Ready;
+					return;
+				}
+			}
+		}
 		if matches!(kind, Kind::External | Kind::Audio | Kind::Video) {
 			d.kind = kind;
 			let head: Arc<[u8]> = head.into();
 			d.head = Some(Arc::clone(&head));
 			match from {
-				ReadFrom::Copy => copy_external(app, id, &file, head, size),
 				ReadFrom::Nowhere if kind != Kind::External => {
 					d.load = Load::Failed(browser_player_failure());
 				},
-				ReadFrom::Disk | ReadFrom::Nowhere => d.load = Load::Ready,
+				_ => d.load = Load::Ready,
 			}
 			return;
 		}
+		let large = large && size > stencil_code::limits::TEXT;
 		if large && from != ReadFrom::Disk {
 			d.load = Load::Failed(failure(&wire::Error::TooLarge(size)));
 			return;
@@ -130,21 +204,48 @@ pub(super) fn watched(app: &mut Tern, doc: u64, stat: Result<wire::Stat, wire::E
 	let Some(d) = app.files.doc_mut(doc) else {
 		return;
 	};
-	if d.seen.as_ref() == Some(&stat) {
+	#[cfg(native)]
+	let stale = d.remote.as_ref().is_some_and(|r| r.stale());
+	#[cfg(wasm)]
+	let stale = false;
+	if !stale && d.seen.as_ref() == Some(&stat) && !matches!(d.load, Load::Failed(_)) {
 		return;
 	}
-	let first = d.seen.is_none();
+	let first = d.seen.is_none() && !stale;
 	d.seen = Some(stat.clone());
 	if let Ok(s) = &stat {
 		d.mtime = Some(s.mtime);
 	}
-	if !first {
+	if first {
+		return;
+	}
+	if d.paged_text() {
+		schedule_refresh(app, doc);
+	} else {
 		let owner = app.ui.body();
 		app.ui.after_for(owner, SETTLE_MS, move |d| {
 			let stat = stat.clone();
 			crate::view::defer(d, move |app| reread(app, doc, &stat));
 		});
 	}
+}
+
+/// Throttle, rather than debounce, a continuously growing log. Keep the
+/// reservation through the RPC: a later change must not cancel a slow read.
+fn schedule_refresh(app: &mut Tern, doc: u64) {
+	let Some(d) = app.files.doc_mut(doc) else {
+		return;
+	};
+	if std::mem::replace(&mut d.refresh_pending, true) {
+		return;
+	}
+	app.ui.after_for(app.ui.body(), SETTLE_MS, move |ui| {
+		crate::view::defer(ui, move |app| {
+			if let Some(latest) = app.files.doc(doc).and_then(|d| d.seen.clone()) {
+				reread(app, doc, &latest);
+			}
+		});
+	});
 }
 
 /// Binary document `doc`'s file rested at `stat` after a change: every
@@ -160,6 +261,9 @@ pub(super) fn reread(app: &mut Tern, doc: u64, stat: &Result<wire::Stat, wire::E
 	else {
 		return;
 	};
+	if stat.is_err() {
+		d.refresh_pending = false;
+	}
 	let stat = match stat {
 		Ok(stat) => stat,
 		Err(wire::Error::NotFound) => {
@@ -178,7 +282,13 @@ pub(super) fn reread(app: &mut Tern, doc: u64, stat: &Result<wire::Stat, wire::E
 	d.size = stat.size;
 	d.updated = Some(now);
 	let large = stat.size > stencil_code::limits::TEXT;
+	let text = d.paged_text();
 	inspect_document(app, doc, stat.size, large, true);
+	if text {
+		// The pager reconciles source changes with its current selection
+		// and scroll position, including a view following the end.
+		return;
+	}
 	// A player/reader showing the same local path must reopen it.
 	let Tern { ui, stage, files, .. } = app;
 	for shown in files.blocks.iter().filter(|s| s.doc == doc) {

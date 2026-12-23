@@ -81,8 +81,8 @@ enum Command {
 /// thread, `symphonia` + `symphonia-opus` decoding, and a platform
 /// [`AudioSink`].
 ///
-/// Dropping an [`AudioPlayer`] stops playback cleanly and joins its worker
-/// thread.
+/// Dropping an [`AudioPlayer`] requests shutdown. A worker blocked on a
+/// range read finishes off the caller's thread.
 pub struct AudioPlayer {
 	cmd_tx: flume::Sender<Command>,
 	state:  Arc<Mutex<AudioState>>,
@@ -126,6 +126,7 @@ impl AudioPlayer {
 		let sink = open_sink(info.sample_rate, info.channels, headless);
 		let worker_wake = wake.unwrap_or_default();
 
+		let local = !matches!(source, MediaSource::Stream { .. });
 		let handle = Builder::new("av-audio", Qos::User)
 			.spawn(move || {
 				let mut worker = AudioWorker {
@@ -162,7 +163,7 @@ impl AudioPlayer {
 			})
 			.map_err(|err| AvError::Backend(format!("failed to spawn audio thread: {err}")))?;
 
-		Ok(Self { cmd_tx, state, worker: Mutex::new(Some(handle)) })
+		Ok(Self { cmd_tx, state, worker: Mutex::new(local.then_some(handle)) })
 	}
 
 	/// Starts or resumes playback. If playback had ended, replays from `0.0`.
@@ -304,7 +305,7 @@ impl AudioWorker {
 		// excessive per-write overhead.
 		let chunk_frames = (self.sample_rate as usize / 50).max(128);
 
-		loop {
+		'playback: loop {
 			if !self.playing {
 				let Ok(cmd) = self.cmd_rx.recv() else {
 					break;
@@ -331,6 +332,9 @@ impl AudioWorker {
 			let needed_in_frames = ((chunk_frames as f64 * f64::from(self.rate)).ceil() as usize) + 2;
 			while self.buffered_in_frames() < needed_in_frames && !self.stream_eof {
 				self.decode_next_packet();
+				if self.cmd_rx.is_disconnected() {
+					break 'playback;
+				}
 			}
 
 			self.produce_output_chunk(chunk_frames);
@@ -364,17 +368,22 @@ impl AudioWorker {
 	/// Drains all currently queued commands without blocking. Returns `false`
 	/// when `Command::Stop` is received or the channel disconnects.
 	fn drain_commands(&mut self) -> bool {
-		loop {
-			match self.cmd_rx.try_recv() {
-				Ok(cmd) => {
-					if !self.handle_command(cmd) {
-						return false;
-					}
-				},
-				Err(flume::TryRecvError::Empty) => return true,
-				Err(flume::TryRecvError::Disconnected) => return false,
+		let mut seek = None;
+		while !self.cmd_rx.is_disconnected() {
+			let cmd = self.cmd_rx.try_recv().ok();
+			if let Some(Command::Seek(target)) = cmd {
+				seek = Some(target);
+				continue;
+			}
+			if let Some(target) = seek.take() {
+				self.handle_command(Command::Seek(target));
+			}
+			let Some(cmd) = cmd else { return true };
+			if !self.handle_command(cmd) {
+				return false;
 			}
 		}
+		false
 	}
 
 	/// Applies one control command. Returns `false` if the worker should exit.
@@ -510,14 +519,22 @@ impl AudioWorker {
 		self.skip_decoded_frames = 0;
 
 		let time = Time::try_from_secs_f64(target).unwrap_or(Time::ZERO);
-		let seek_result = self
-			.format
-			.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
-			.or_else(|_| {
-				self
-					.format
-					.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(self.track_id) })
-			});
+		// Some demuxers implement accurate seeks by decoding from an
+		// earlier point (even the start). Prefer their index for streams.
+		let seek_result = if matches!(self.source, MediaSource::Stream { .. }) {
+			self
+				.format
+				.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(self.track_id) })
+		} else {
+			self
+				.format
+				.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
+				.or_else(|_| {
+					self
+						.format
+						.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(self.track_id) })
+				})
+		};
 
 		match seek_result {
 			Ok(seeked) => {
@@ -821,6 +838,79 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(5));
 		}
 		pred()
+	}
+
+	#[test]
+	fn stream_probe_and_seek_decode_sparse_wav_to_eof() {
+		use std::io;
+
+		use crate::{StreamSource, probe_audio};
+
+		// One hour of mono 48 kHz PCM. Only the header, first seconds of
+		// silence and last seconds of positive samples are available.
+		const BYTES: u32 = 3600 * 48_000 * 2;
+		struct Wav([u8; 44]);
+		impl StreamSource for Wav {
+			fn len(&self) -> u64 {
+				u64::from(BYTES) + 44
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+				let end = offset + buf.len() as u64;
+				assert!(end <= self.len() && buf.len() <= 512 << 10);
+				if offset > self.len() - (512 << 10) {
+					buf.fill(0x40);
+				} else {
+					assert!(end <= 512 << 10, "scanned the WAV body");
+					buf.fill(0);
+					if offset < 44 {
+						let header = &self.0[offset as usize..];
+						let n = header.len().min(buf.len());
+						buf[..n].copy_from_slice(&header[..n]);
+					}
+				}
+				Ok(buf.len())
+			}
+		}
+
+		let mut header = *synth_wav_pcm16(48_000, 1, 440.0, 0.0, 0.0)
+			.first_chunk::<44>()
+			.unwrap();
+		header[4..8].copy_from_slice(&(36 + BYTES).to_le_bytes());
+		header[40..44].copy_from_slice(&BYTES.to_le_bytes());
+		let source = MediaSource::stream(Arc::new(Wav(header)), Some("wav".into()));
+		let info = probe_audio(&source).unwrap();
+		assert_eq!((info.duration_secs, info.bitrate_kbps), (Some(3600.0), Some(768)));
+
+		let mut stream = open_stream(&source, &make_codec_registry()).unwrap();
+		let first = stream.format.next_packet().unwrap().unwrap();
+		let buf = stream.decoder.decode(&first).unwrap();
+		let mut samples = vec![0.0_f32; buf.samples_interleaved()];
+		buf.copy_to_slice_interleaved(&mut samples);
+		assert!(samples.iter().all(|&sample| sample == 0.0));
+
+		stream
+			.format
+			.seek(SeekMode::Accurate, SeekTo::Time {
+				time:     Time::try_from_secs_f64(3599.99).unwrap(),
+				track_id: Some(stream.track_id),
+			})
+			.unwrap();
+		stream.decoder.reset();
+		let mut frames = 0;
+		while let Some(packet) = stream.format.next_packet().unwrap() {
+			let buf = stream.decoder.decode(&packet).unwrap();
+			samples.resize(buf.samples_interleaved(), 0.0);
+			buf.copy_to_slice_interleaved(&mut samples);
+			assert!(samples.iter().all(|&sample| (0.50..0.51).contains(&sample)));
+			frames += buf.frames();
+		}
+		assert!((480..=4096).contains(&frames));
+
+		let player = AudioPlayer::open(source, true, None).unwrap();
+		player.seek(3599.95);
+		player.play();
+		assert!(wait_until(Duration::from_secs(2), || player.state().ended));
 	}
 
 	#[test]

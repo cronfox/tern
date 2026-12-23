@@ -204,6 +204,25 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 	options.open(path)
 }
 
+/// Opens a regular file for a viewer. Check the actual handle so a rename
+/// cannot turn a read into a wait for a FIFO writer or a device read.
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+	let file = open_read(path)?;
+	regular_size(&file)?;
+	Ok(file)
+}
+
+fn regular_size(file: &File) -> io::Result<u64> {
+	let meta = file.metadata()?;
+	if meta.is_file() {
+		Ok(meta.len())
+	} else if meta.is_dir() {
+		Err(io::ErrorKind::IsADirectory.into())
+	} else {
+		Err(io::ErrorKind::InvalidInput.into())
+	}
+}
+
 impl Blocks {
 	/// Opens `path` for reading; its stat is the open file's.
 	pub fn open(path: &Path) -> io::Result<(Self, Stat)> {
@@ -270,15 +289,7 @@ pub fn read_range(
 	let _span =
 		tracing::debug_span!("file_read_range", path = %path.display(), bytes = len).entered();
 	let mut file = open_read(path)?;
-	let meta = file.metadata()?;
-	if !meta.is_file() {
-		return Err(io::Error::from(if meta.is_dir() {
-			io::ErrorKind::IsADirectory
-		} else {
-			io::ErrorKind::InvalidInput
-		}));
-	}
-	let size = meta.len();
+	let size = regular_size(&file)?;
 	let start = offset.min(size);
 	let end = start.saturating_add(len).min(size);
 	file.seek(SeekFrom::Start(start))?;

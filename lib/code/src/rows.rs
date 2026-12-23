@@ -99,7 +99,11 @@ impl CodeView {
 			frame.tab = self.text.map.tab();
 			frame.gutter = gutter;
 			frame.blame_cols = blame_cols;
-			frame.line_numbers = self.effective_line_numbers();
+			frame.line_numbers = if self.pages.as_ref().is_some_and(|p| p.line.is_none()) {
+				crate::LineNumberMode::Off
+			} else {
+				self.effective_line_numbers()
+			};
 			frame.whitespace = self.text.whitespace;
 			frame.rulers.clone_from(&self.text.rulers);
 			frame.ligatures = self.text.ligatures;

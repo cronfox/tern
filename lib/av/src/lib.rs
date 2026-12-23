@@ -23,5 +23,5 @@ pub mod video;
 pub use audio::{AudioInfo, AudioMetadata, AudioPlayer, AudioState, extract_waveform, probe_audio};
 pub use error::{AvError, Result};
 pub use source::MediaSource;
-pub use stream::{StreamReader, StreamSource};
+pub use stream::{PlaybackScope, PlaybackUrl, StreamReader, StreamSource};
 pub use video::{VideoFrame, VideoInfo, VideoPlayer, VideoState};

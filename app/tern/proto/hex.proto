@@ -1,0 +1,19 @@
+// One independent stride of the hex viewer's find. The host reads the
+// overlap needed at the right edge; no file contents travel in the reply.
+syntax = "proto3";
+
+package tern.files;
+
+message HexRequest {
+  // Consider match starts in [offset, offset + starts).
+  uint64 offset = 1;
+  uint32 starts = 2;
+  bytes needle = 3;
+  bool fold = 4;  // ASCII case-insensitive text; false for hex patterns.
+  uint32 limit = 5;  // Remaining capacity in the view's match list.
+}
+
+message HexMatches {
+  // Increasing offsets relative to the stride's first byte.
+  repeated uint32 offsets = 1;
+}

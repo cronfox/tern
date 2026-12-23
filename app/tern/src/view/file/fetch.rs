@@ -3,22 +3,6 @@
 
 use super::*;
 
-/// Streams remote document `id`'s file (`file`) into a local copy for the
-/// platform's reader or player.
-pub(super) fn copy_external(app: &mut Tern, id: u64, file: &FileRef, head: Arc<[u8]>, size: u64) {
-	stream_copy(app, ReadOwner::Document(id), file, head, size, move |app, copy| {
-		if let Some(d) = app.files.doc_mut(id) {
-			match copy {
-				Ok(copy) => {
-					d.local = Some(copy);
-					d.load = Load::Ready;
-				},
-				Err(err) => d.load = Load::Failed(failure(&err)),
-			}
-		}
-	});
-}
-
 /// Runs a blocking disk operation off the window thread. The file-service wake
 /// delivers its answer unless the owner canceled it in the meantime.
 pub(crate) fn worker_io<T: Send + 'static>(
@@ -62,78 +46,6 @@ pub(super) fn poll_io(app: &mut Tern) -> bool {
 		}
 	}
 	changed
-}
-
-/// Streams a remote file to a native reader. Ask for the next chunk only
-/// after the previous write has landed, bounding both memory and disk work.
-pub(crate) fn stream_copy(
-	app: &mut Tern,
-	owner: ReadOwner,
-	file: &FileRef,
-	head: impl AsRef<[u8]> + Send + 'static,
-	size: u64,
-	reply: impl FnOnce(&mut Tern, Result<LocalCopy, wire::Error>) + 'static,
-) {
-	let key = match owner {
-		ReadOwner::Document(id) | ReadOwner::Viewer(id) => id,
-	};
-	let target = file.clone();
-	let path = file.clone();
-	let at = head.as_ref().len() as u64;
-	worker_io(
-		app,
-		owner,
-		move || {
-			use std::io::Write;
-			let (mut out, copy) = LocalCopy::create(key, &path)?;
-			out.write_all(head.as_ref())?;
-			Ok((out, copy))
-		},
-		move |app, result: std::io::Result<_>| match result {
-			Ok((out, copy)) => copy_more(app, owner, target, out, copy, at, size, Box::new(reply)),
-			Err(err) => reply(app, Err(wire::Error::Io(err.to_string()))),
-		},
-	);
-}
-
-type CopyReply = Box<dyn FnOnce(&mut Tern, Result<LocalCopy, wire::Error>)>;
-
-fn copy_more(
-	app: &mut Tern,
-	owner: ReadOwner,
-	target: FileRef,
-	mut out: std::fs::File,
-	copy: LocalCopy,
-	at: u64,
-	size: u64,
-	reply: CopyReply,
-) {
-	if at >= size {
-		drop(out);
-		reply(app, Ok(copy));
-		return;
-	}
-	let end = size.min(at.saturating_add(1 << 20));
-	let file = target.clone();
-	range(app, owner, &file, Vec::new(), at..end, move |app, read| {
-		let (bytes, actual_size) = match read {
-			Ok(read) => read,
-			Err(err) => return reply(app, Err(err)),
-		};
-		let next = at + bytes.len() as u64;
-		worker_io(
-			app,
-			owner,
-			move || {
-				use std::io::Write;
-				out.write_all(&bytes).map(|()| out)
-			},
-			move |app, result| match result {
-				Ok(out) => copy_more(app, owner, target, out, copy, next, size.min(actual_size), reply),
-				Err(err) => reply(app, Err(wire::Error::Io(err.to_string()))),
-			},
-		);
-	});
 }
 
 /// Streams `file` for download `job` ([`crate::view::transfer::piece`] writes
@@ -233,50 +145,66 @@ pub(super) fn asset_path(base: &FileRef, src: &str) -> PathBuf {
 /// answers are ignored; a copy's file is removed.
 pub(crate) fn cancel_fetches(app: &mut Tern, key: u64) {
 	cancel_reads(app, ReadOwner::Viewer(key));
-	app.files
-		.fetches
-		.retain(|f| !matches!(f.what, Fetching::Asset(id, _) if id == key));
+	let files = &mut app.files;
+	files.fetches.retain(|f| {
+		if matches!(f.what, Fetching::Asset(id, _) if id == key) {
+			files.client.cancel_bytes(f.ticket);
+			return false;
+		}
+		true
+	});
 }
 
 pub(super) fn cancel_reads(app: &mut Tern, owner: ReadOwner) {
-	app.files
-		.fetches
-		.retain(|f| !matches!(f.what, Fetching::Read(id, _) if id == owner));
-	app.files.io.retain(|(id, _)| *id != owner);
+	let files = &mut app.files;
+	files.fetches.retain(|f| {
+		if matches!(f.what, Fetching::Read(id, _) if id == owner) {
+			files.client.cancel_bytes(f.ticket);
+			return false;
+		}
+		true
+	});
+	files.io.retain(|(id, _)| *id != owner);
 }
 
 /// Fetches External document `id`'s bytes for the hex view (they are not
 /// held while the platform's reader shows the file).
 pub(super) fn fetch_hex(app: &mut Tern, id: u64) {
-	let Some(file) = app
-		.files
-		.doc_mut(id)
-		.filter(|d| d.fetch.is_none())
-		.map(|d| d.file.clone())
-	else {
+	let Some(doc) = app.files.doc(id) else {
 		return;
 	};
-	let local = if crate::session::hosts::on_this_machine(file.host) {
-		Some(file.path.clone())
+	let file = doc.file.clone();
+	if crate::session::hosts::on_this_machine(file.host) {
+		open_pages(app, id, file.path);
 	} else {
-		app.files
-			.doc(id)
-			.and_then(|d| d.local.as_ref())
-			.map(|copy| copy.path().to_path_buf())
-	};
-	if let Some(path) = local {
-		open_pages(app, id, path);
-		return;
-	}
-	let ticket = app.files.client.bytes(&file, 0..u64::MAX);
-	if let Some(d) = app.files.doc_mut(id) {
-		d.fetch = Some((ticket, Vec::new()));
-		d.load = Load::Loading { done: 0, total: d.size };
+		// A browser cannot open a disk page source. Never request an
+		// unbounded range just because a player has no local path.
+		let size = doc.size;
+		let Some(d) = app.files.doc_mut(id) else {
+			return;
+		};
+		if size > stencil_code::limits::FULL {
+			d.load = Load::Failed(failure(&wire::Error::TooLarge(size)));
+			return;
+		}
+		d.load = Load::Loading { done: 0, total: size };
+		read_through(app, ReadOwner::Document(id), &file, Vec::new(), size, move |app, read| {
+			if let Some(d) = app.files.doc_mut(id) {
+				match read {
+					Ok((bytes, size)) => {
+						d.bytes = Some(bytes.into());
+						d.size = size;
+						d.load = Load::Ready;
+					},
+					Err(error) => d.load = Load::Failed(failure(&error)),
+				}
+			}
+		});
 	}
 }
 
 /// A byte fetch finished: hands an asset to its view, opens Compare,
-/// shows a remote External file's local copy, or keeps a block's bytes
+/// sends a bounded read to its caller, or keeps a block's bytes
 /// for [`fetched_bytes`].
 pub(super) fn fetched(app: &mut Tern, fetch: Fetch) {
 	match fetch.what {

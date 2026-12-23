@@ -362,11 +362,83 @@ impl Drop for TempMediaFile {
 	}
 }
 
-/// Ensures `source` is accessible as a local filesystem path, materializing a
-/// temporary file in `std::env::temp_dir()` when `source` is
-/// [`MediaSource::Bytes`].
+/// Input for a backend without a Rust reader interface. Keep the grant
+/// inside the worker until all consumers close. Never format this value.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn materialize_path(source: &MediaSource) -> Result<(PathBuf, Option<TempMediaFile>)> {
+enum PlaybackInput {
+	File(PathBuf),
+	Http {
+		url:     crate::PlaybackUrl,
+		demuxer: &'static str,
+		_source: Arc<dyn crate::StreamSource>,
+	},
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlaybackInput {
+	fn check_active(&self) -> Result<()> {
+		if matches!(self, Self::Http { url, .. } if url.revoked.is_disconnected()) {
+			return Err(AvError::Io(std::io::ErrorKind::Interrupted.into()));
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "windows")]
+	fn as_os_str(&self) -> &std::ffi::OsStr {
+		match self {
+			Self::File(path) => path.as_os_str(),
+			Self::Http { url, .. } => url.address.as_ref(),
+		}
+	}
+}
+
+// Only accept the literal loopback authority and unescaped, opaque route
+// components used by the capability server. No userinfo, URL parsing
+// ambiguities, path traversal, query parameters or fragments.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_loopback_url(url: &str) -> bool {
+	let Some((port, path)) = url
+		.strip_prefix("http://127.0.0.1:")
+		.and_then(|s| s.split_once('/'))
+	else {
+		return false;
+	};
+	url.len() <= 1024
+		&& port.bytes().all(|b| b.is_ascii_digit())
+		&& port.parse::<u16>().is_ok_and(|p| p != 0)
+		&& path.split('/').all(|part| {
+			!matches!(part, "" | "." | "..")
+				&& part
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+		})
+}
+
+// Never let an extension or a renamed playlist choose a network demuxer.
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_demuxer(head: &[u8], len: u64) -> Option<&'static str> {
+	use stencil_filetype::FileType;
+	match FileType::sniff(head) {
+		Some(FileType::Mp4 | FileType::Mov) => Some("mov"),
+		Some(FileType::Mkv | FileType::Webm) => Some("matroska"),
+		Some(FileType::Avi) => Some("avi"),
+		Some(FileType::Asf | FileType::Wmv) => Some("asf"),
+		// Older QuickTime files need not begin with an ftyp atom.
+		_ if matches!(head.get(4..8), Some(b"moov" | b"mdat" | b"wide" | b"free")) => {
+			let (size, min) = match u32::from_be_bytes(*head.first_chunk()?) {
+				0 => (len, 8), // Extends to EOF.
+				1 => (u64::from_be_bytes(*head.get(8..)?.first_chunk()?), 16),
+				size => (u64::from(size), 8),
+			};
+			(min..=len).contains(&size).then_some("mov")
+		},
+		_ if head.starts_with(b"\0\0\x01\xba") || head.starts_with(b"\0\0\x01\xb3") => Some("mpeg"),
+		_ => None,
+	}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn playback_input(source: &MediaSource) -> Result<(PlaybackInput, Option<TempMediaFile>)> {
 	static COUNTER: AtomicU64 = AtomicU64::new(0);
 	match source {
 		MediaSource::Path(path) => {
@@ -376,7 +448,7 @@ pub(crate) fn materialize_path(source: &MediaSource) -> Result<(PathBuf, Option<
 					format!("video file not found: {}", path.display()),
 				)));
 			}
-			Ok((path.clone(), None))
+			Ok((PlaybackInput::File(path.clone()), None))
 		},
 		MediaSource::Bytes { data, hint_ext } => {
 			let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -388,8 +460,56 @@ pub(crate) fn materialize_path(source: &MediaSource) -> Result<(PathBuf, Option<
 				.unwrap_or("bin");
 			let path = std::env::temp_dir().join(format!("stencil-av-{pid}-{id}.{ext}"));
 			std::fs::write(&path, data.as_ref())?;
-			Ok((path.clone(), Some(TempMediaFile { path })))
+			Ok((PlaybackInput::File(path.clone()), Some(TempMediaFile { path })))
 		},
+		MediaSource::Stream { source, .. } => {
+			let mut head = [0u8; 64];
+			let size = source.len().min(head.len() as u64) as usize;
+			let n = source.read_at(0, &mut head[..size])?;
+			let demuxer = stream_demuxer(&head[..n], source.len())
+				.ok_or_else(|| AvError::UnsupportedFormat("unrecognized video container".into()))?;
+			let url = source
+				.playback_url()
+				.ok()
+				.filter(|url| is_loopback_url(&url.address))
+				.ok_or_else(|| AvError::Backend("private playback URL unavailable".into()))?;
+			Ok((PlaybackInput::Http { url, demuxer, _source: Arc::clone(source) }, None))
+		},
+	}
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stream_input_rejects_non_loopback_and_disguised_playlists() {
+		for url in [
+			"file:///secret",
+			"http://127.0.0.1:80@elsewhere/secret",
+			"http://127.0.0.1:80/../secret",
+			"http://127.0.0.1:80/secret\r\nHost: elsewhere",
+			"http://127.0.0.1:0/secret",
+			"http://elsewhere:8080/secret",
+		] {
+			assert!(!is_loopback_url(url));
+		}
+		assert!(is_loopback_url("http://127.0.0.1:12345/.media/0123abcd.mp4"));
+		assert!(stream_demuxer(b"#EXTM3U\nhttp://elsewhere/a.ts\n", 128).is_none());
+		assert!(stream_demuxer(b"ffconcat version 1.0\nfile 'other.mp4'", 128).is_none());
+		assert!(stream_demuxer(b"<MPD><BaseURL>http://elsewhere</BaseURL></MPD>", 128).is_none());
+	}
+
+	#[test]
+	fn stream_legacy_quicktime_accepts_large_atoms_but_rejects_truncation() {
+		let head = b"\x04\0\0\0mdat";
+		assert_eq!(stream_demuxer(head, 65 << 20), Some("mov"));
+		assert!(stream_demuxer(head, 63 << 20).is_none());
+		assert!(stream_demuxer(b"\0\0\0\x04moov", 64).is_none());
+		assert!(stream_demuxer(b"\0\0\0\x01mdat", 1 << 40).is_none());
+		let wide = b"\0\0\0\x01mdat\0\0\0\x02\0\0\0\0";
+		assert_eq!(stream_demuxer(wide, 9 << 30), Some("mov"));
+		assert!(stream_demuxer(wide, 7 << 30).is_none());
 	}
 }
 

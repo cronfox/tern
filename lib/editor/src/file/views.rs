@@ -20,6 +20,13 @@ impl FileView {
 	/// row in an editable text.
 	pub fn open_find(&mut self, ui: &mut UiDocument, doc: Option<&Document>) {
 		match self.mode {
+			Mode::Source | Mode::Text if self.fed.paged.is_some() => {
+				if let Some(code) = self.views.code {
+					code.with(ui, |ui, view, doc| {
+						view.open_find(ui, doc, stencil_code::find::Mode::Find, false)
+					});
+				}
+			},
 			Mode::Rendered if self.kind != Kind::Markup => {
 				if let (Some(md), Some(doc)) = (self.views.markdown, doc) {
 					md.with_view(ui, |ui, md| md.open_find(ui, doc));
@@ -57,6 +64,10 @@ impl FileView {
 		}
 		if let (Some(code), Some(doc)) = (self.views.code, doc) {
 			code.with_view(ui, |ui, code| apply_prefs(ui, code, doc, &prefs, self.kind));
+		} else if self.fed.paged.is_some()
+			&& let Some(code) = self.views.code
+		{
+			code.with(ui, |ui, code, doc| apply_prefs(ui, code, doc, &prefs, self.kind));
 		}
 		if let Some(md) = self.views.markdown {
 			md.with_view(ui, |ui, md| {
@@ -417,6 +428,53 @@ impl FileView {
 		}
 	}
 
+	/// Streams the original file through the native player. Do not run
+	/// local-path probes or whole-track reads for a range-backed source.
+	pub fn show_media_stream(
+		&mut self,
+		ui: &mut UiDocument,
+		source: &Arc<dyn stencil_av::StreamSource>,
+	) {
+		if !self.fed.binary {
+			self.fed.binary = true;
+			self.head.chrome = None;
+		}
+		self.apply_chrome(ui);
+		self.sync_views(ui);
+		let name = self.shown_path();
+		match self.mode {
+			Mode::Audio => {
+				self
+					.ensure_audio(ui)
+					.with(ui, |ui, audio| audio.show_stream(ui, source, &name));
+			},
+			Mode::Video => {
+				self
+					.ensure_video(ui)
+					.with(ui, |ui, video| video.show_stream(ui, source, &name));
+			},
+			_ => {},
+		}
+	}
+
+	/// A host-backed archive has a tree and named members, not a byte buffer.
+	pub fn show_archive_source(
+		&mut self,
+		ui: &mut UiDocument,
+		source: &Arc<dyn crate::archive_view::ArchiveSource>,
+	) {
+		if !self.fed.binary {
+			self.fed.binary = true;
+			self.head.chrome = None;
+		}
+		self.apply_chrome(ui);
+		self.sync_views(ui);
+		let name = self.shown_path();
+		self
+			.ensure_archive(ui)
+			.with(ui, |ui, archive| archive.show_source(ui, source, &name));
+	}
+
 	/// Streams a local audio or video file straight from disk without loading
 	/// its bytes into RAM. Cheap no-op when `path` is unchanged.
 	pub fn show_media_path(&mut self, ui: &mut UiDocument, path: &std::path::Path) {
@@ -452,7 +510,7 @@ impl FileView {
 	pub fn show_pages(&mut self, ui: &mut UiDocument, source: &Arc<dyn crate::hex::ByteSource>) {
 		self.apply_chrome(ui);
 		self.sync_views(ui);
-		if self.kind == Kind::Unsupported || self.mode == Mode::Card {
+		if self.mode == Mode::Card {
 			self.start_facts_pages(source);
 		}
 		if self.mode != Mode::Hex
@@ -506,7 +564,11 @@ impl FileView {
 			}
 		}
 		if let Some(hex) = self.views.hex {
-			ui.toggle_class(hex.root(), "ed-off", self.mode != Mode::Hex);
+			let off = self.mode != Mode::Hex;
+			if off && !ui.has_class(hex.root(), "ed-off") {
+				hex.with(ui, |_, view| view.hide());
+			}
+			ui.toggle_class(hex.root(), "ed-off", off);
 		}
 		if let Some(docx) = &self.views.docx {
 			ui.toggle_class(docx.root(), "ed-off", self.mode != Mode::Document);
@@ -533,7 +595,11 @@ impl FileView {
 			}
 		}
 		if let Some(archive) = self.views.archive {
-			ui.toggle_class(archive.root(), "ed-off", self.mode != Mode::Archive);
+			let off = self.mode != Mode::Archive;
+			if off && !ui.has_class(archive.root(), "ed-off") {
+				archive.with(ui, |ui, view| view.hide(ui));
+			}
+			ui.toggle_class(archive.root(), "ed-off", off);
 		}
 		if let Some(font) = &self.views.font {
 			ui.toggle_class(font.root(), "ed-off", self.mode != Mode::Font);
@@ -696,6 +762,7 @@ impl FileView {
 	/// The block now shows another file: drops the views and what they
 	/// showed (the status follows from the host).
 	pub fn reset(&mut self, ui: &mut UiDocument) {
+		self.fed.paged = None;
 		if let Some(code) = self.views.code.take() {
 			ui.remove(code.root());
 		}

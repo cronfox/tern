@@ -61,7 +61,7 @@ use super::{
 	VideoBackend, VideoFrame, VideoInfo, VideoState, notify_wake, premul_rgba_bytes_to_bitmap,
 };
 use crate::{
-	AvError, MediaSource, Result,
+	AvError, MediaSource, Result, StreamReader,
 	audio::{make_codec_registry, open_media_source_stream},
 };
 
@@ -122,6 +122,7 @@ impl PortableVideoBackend {
 	/// Opens `source` with the RIFF AVI demuxer or Symphonia, decoding
 	/// frame 0 synchronously before returning.
 	pub fn open(source: &MediaSource, headless: bool, wake: Option<Wake>) -> Result<Self> {
+		let local = !matches!(source, MediaSource::Stream { .. });
 		// Android's codec and image reader belong to the decoder thread.
 		// Elsewhere decline unsupported codecs before starting a worker.
 		#[cfg(target_os = "android")]
@@ -148,7 +149,7 @@ impl PortableVideoBackend {
 			})?;
 
 		match init_rx.recv() {
-			Ok(Ok(shared)) => Ok(Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }),
+			Ok(Ok(shared)) => Ok(Self { shared, cmd_tx, worker: Mutex::new(local.then_some(worker)) }),
 			Ok(Err(err)) => {
 				let _ = worker.join();
 				Err(err)
@@ -356,6 +357,11 @@ fn is_riff_avi(source: &MediaSource) -> bool {
 			}
 			header.copy_from_slice(&data[..12]);
 		},
+		MediaSource::Stream { source, .. } => {
+			if source.len() < 12 || !matches!(source.read_at(0, &mut header), Ok(12)) {
+				return false;
+			}
+		},
 		MediaSource::Path(path) => {
 			let Ok(mut file) = File::open(path) else {
 				return false;
@@ -428,7 +434,7 @@ fn run_worker(
 	let mut wall_origin = Instant::now();
 	let mut pending_cmd: Option<Cmd> = None;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if let Some(c) = pending_cmd.take() {
 			Some(c)
 		} else if playing {
@@ -471,7 +477,15 @@ fn run_worker(
 					shared.lock().playing = false;
 					notify_wake(wake.as_ref());
 				},
-				Cmd::Seek(secs) => {
+				Cmd::Seek(mut secs) => {
+					while let Ok(cmd) = cmd_rx.try_recv() {
+						if let Cmd::Seek(next) = cmd {
+							secs = next;
+						} else {
+							pending_cmd = Some(cmd);
+							break;
+						}
+					}
 					let target = shared
 						.lock()
 						.duration_secs
@@ -992,10 +1006,13 @@ impl SymphoniaVideoStream {
 
 	fn seek(&mut self, secs: f64) -> Result<Option<RgbaFrame>> {
 		let target_time = Time::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
-		let _ = self.format.seek(SeekMode::Coarse, SeekTo::Time {
-			time:     target_time,
-			track_id: Some(self.video_track),
-		});
+		self
+			.format
+			.seek(SeekMode::Coarse, SeekTo::Time {
+				time:     target_time,
+				track_id: Some(self.video_track),
+			})
+			.map_err(|err| AvError::Decode(err.to_string()))?;
 		if let SymphoniaVideoCodec::Av1(av1) = &mut self.video_codec {
 			av1.reset()?;
 		}
@@ -1072,8 +1089,7 @@ struct AviAudioFormat {
 struct AviStream {
 	reader:           Box<dyn ReadSeek>,
 	video_codec:      AviVideoCodec,
-	video_chunks:     Vec<(u64, u32)>,
-	audio_chunks:     Vec<(u64, u32)>,
+	chunks:           AviChunks,
 	audio_format:     Option<AviAudioFormat>,
 	audio_sink:       Option<Box<dyn AudioSink>>,
 	next_video_index: usize,
@@ -1086,6 +1102,7 @@ impl AviStream {
 		let mut reader: Box<dyn ReadSeek> = match source {
 			MediaSource::Path(path) => Box::new(File::open(path)?),
 			MediaSource::Bytes { data, .. } => Box::new(Cursor::new(Arc::clone(data))),
+			MediaSource::Stream { source, .. } => Box::new(StreamReader::new(Arc::clone(source))),
 		};
 
 		let file_len = reader.seek(SeekFrom::End(0))?;
@@ -1111,8 +1128,9 @@ impl AviStream {
 		let mut video_bih: Option<(u32, i32, u16, [u8; 4])> = None;
 		let mut audio_format: Option<AviAudioFormat> = None;
 
-		let mut video_chunks = Vec::new();
-		let mut audio_chunks = Vec::new();
+		let streaming = matches!(source, MediaSource::Stream { .. });
+		let mut chunks = AviChunks::default();
+		let mut total_frames = 0;
 
 		let mut pos = 12u64;
 		while pos + 8 <= riff_end {
@@ -1132,6 +1150,7 @@ impl AviStream {
 						data_start + 4,
 						data_end,
 						&mut avih_us_per_frame,
+						&mut total_frames,
 						&mut avih_width,
 						&mut avih_height,
 						&mut stream_idx,
@@ -1143,23 +1162,26 @@ impl AviStream {
 						&mut audio_format,
 					)?;
 				} else if &list_type == b"movi" {
-					index_avi_movi(
-						&mut reader,
-						data_start + 4,
-						data_end,
-						video_stream_idx.unwrap_or(0),
-						audio_stream_idx,
-						&mut video_chunks,
-						&mut audio_chunks,
-					)?;
+					chunks.video_stream = video_stream_idx.unwrap_or(0);
+					chunks.audio_stream = audio_stream_idx;
+					chunks.pending.push(data_start + 4..data_end);
+					if !streaming {
+						chunks.scan_to(&mut reader, usize::MAX)?;
+					}
 				}
+			} else if streaming && &fourcc == b"idx1" && !chunks.pending.is_empty() {
+				chunks.read_index(&mut reader, size)?;
 			}
 
 			// RIFF chunks are word-aligned (padded to even byte boundary).
 			pos = data_start + u64::from(size) + u64::from(size & 1);
 		}
 
-		if video_chunks.is_empty() {
+		// Unindexed range sources build their index during playback, not by
+		// walking the entire movie before displaying the poster.
+		chunks.pending.reverse();
+		chunks.scan_to(&mut reader, 0)?;
+		if chunks.video.is_empty() {
 			return Err(AvError::NoVideoTrack);
 		}
 
@@ -1192,7 +1214,7 @@ impl AviStream {
 		} else {
 			// Sniff the first chunk for JPEG SOI (0xFF 0xD8) in case handler
 			// wasn't set.
-			let (off, sz) = video_chunks[0];
+			let (off, sz) = chunks.video[0];
 			let mut magic = [0u8; 2];
 			if sz >= 2 {
 				reader.seek(SeekFrom::Start(off))?;
@@ -1215,10 +1237,15 @@ impl AviStream {
 			.unwrap_or(30.0)
 			.clamp(1.0, 240.0);
 
-		let duration_secs = Some(video_chunks.len() as f64 / f64::from(fps));
+		let frames = if chunks.pending.is_empty() {
+			chunks.video.len()
+		} else {
+			total_frames as usize
+		};
+		let duration_secs = (frames > 0).then_some(frames as f64 / f64::from(fps));
 
 		let (audio_sink, has_audio, audio_codec) = if let Some(af) = audio_format
-			&& !audio_chunks.is_empty()
+			&& (!chunks.audio.is_empty() || !chunks.pending.is_empty())
 			&& (af.format_tag == 1 || af.format_tag == 3)
 			&& af.sample_rate > 0
 			&& af.channels > 0
@@ -1243,8 +1270,7 @@ impl AviStream {
 		Ok(Self {
 			reader,
 			video_codec,
-			video_chunks,
-			audio_chunks,
+			chunks,
 			audio_format,
 			audio_sink,
 			next_video_index: 0,
@@ -1255,9 +1281,13 @@ impl AviStream {
 
 	fn decode_frame_at(&mut self, index: usize) -> Result<RgbaFrame> {
 		let &(offset, size) = self
-			.video_chunks
+			.chunks
+			.video
 			.get(index)
 			.ok_or_else(|| AvError::Decode("AVI frame index out of range".to_string()))?;
+		if u64::from(size) > MAX_VIDEO_PIXELS * 4 + 8192 {
+			return Err(AvError::Decode("oversized AVI frame".into()));
+		}
 		self.reader.seek(SeekFrom::Start(offset))?;
 		let mut buf = vec![0u8; size as usize];
 		self.reader.read_exact(&mut buf)?;
@@ -1271,87 +1301,89 @@ impl AviStream {
 	}
 
 	fn next_video_frame(&mut self, play_audio: bool, gain: f32) -> Result<Option<RgbaFrame>> {
-		if self.next_video_index >= self.video_chunks.len() {
+		self
+			.chunks
+			.scan_to(&mut self.reader, self.next_video_index)?;
+		if self.next_video_index >= self.chunks.video.len() {
+			// With progressive indexing, this final scan can discover PCM
+			// after the last video chunk (even after a one-frame poster).
+			if play_audio {
+				self.push_audio_until(self.chunks.audio.len(), gain)?;
+			}
 			return Ok(None);
 		}
 		let idx = self.next_video_index;
 		let frame = self.decode_frame_at(idx)?;
 		self.next_video_index += 1;
 
-		if play_audio && !self.audio_chunks.is_empty() {
-			let target_audio = ((self.next_video_index * self.audio_chunks.len())
-				/ self.video_chunks.len().max(1))
-			.min(self.audio_chunks.len());
-			while self.next_audio_index < target_audio {
-				self.push_audio_chunk(self.next_audio_index, gain);
-				self.next_audio_index += 1;
-			}
+		if play_audio && !self.chunks.audio.is_empty() {
+			self.push_audio_until(self.chunks.audio_position(self.next_video_index), gain)?;
 		}
 		Ok(Some(frame))
 	}
 
-	fn push_audio_chunk(&mut self, idx: usize, gain: f32) {
+	fn push_audio_until(&mut self, target: usize, gain: f32) -> Result<()> {
+		if self.next_audio_index >= target {
+			return Ok(());
+		}
 		let (Some(af), Some(sink)) = (self.audio_format, self.audio_sink.as_mut()) else {
-			return;
+			return Ok(());
 		};
-		let Some(&(offset, size)) = self.audio_chunks.get(idx) else {
-			return;
+		let sample_bytes = match (af.format_tag, af.bits_per_sample) {
+			(1, 8) => 1,
+			(1, 16) => 2,
+			(3, 32) => 4,
+			_ => return Ok(()),
 		};
-		if self.reader.seek(SeekFrom::Start(offset)).is_err() {
-			return;
+		// A single non-interleaved PCM chunk can span the whole movie.
+		// Split on complete channel frames, not arbitrary byte boundaries.
+		const SAMPLES: usize = 4096;
+		let frame_bytes = sample_bytes * usize::from(af.channels);
+		let block_bytes = SAMPLES * sample_bytes / frame_bytes * frame_bytes;
+		if block_bytes == 0 {
+			return Err(AvError::Decode("invalid AVI channel count".into()));
 		}
-		let mut raw = vec![0u8; size as usize];
-		if self.reader.read_exact(&mut raw).is_err() {
-			return;
+		let mut raw = [0u8; SAMPLES * 4];
+		let mut samples = [0.0f32; SAMPLES];
+		while self.next_audio_index < target {
+			let (offset, size) = self.chunks.audio[self.next_audio_index];
+			self.reader.seek(SeekFrom::Start(offset))?;
+			let mut left = size as usize / frame_bytes * frame_bytes;
+			while left > 0 {
+				let n = left.min(block_bytes);
+				self.reader.read_exact(&mut raw[..n])?;
+				let output = &mut samples[..n / sample_bytes];
+				for (sample, bytes) in output.iter_mut().zip(raw[..n].chunks_exact(sample_bytes)) {
+					let value = match sample_bytes {
+						1 => (f32::from(bytes[0]) - 128.0) / 128.0,
+						2 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32_768.0,
+						_ => f32::from_le_bytes(bytes.try_into().unwrap()),
+					};
+					*sample = value * gain;
+				}
+				sink.write_f32(output)?;
+				left -= n;
+			}
+			self.next_audio_index += 1;
 		}
-		let samples: Vec<f32> = match (af.format_tag, af.bits_per_sample) {
-			(1, 8) => raw
-				.iter()
-				.map(|&b| ((f32::from(b) - 128.0) / 128.0) * gain)
-				.collect(),
-			(1, 16) => raw
-				.as_chunks::<2>()
-				.0
-				.iter()
-				.map(|&c| (f32::from(i16::from_le_bytes(c)) / 32_768.0) * gain)
-				.collect(),
-			(3, 32) => raw
-				.as_chunks::<4>()
-				.0
-				.iter()
-				.map(|&c| f32::from_le_bytes(c) * gain)
-				.collect(),
-			_ => return,
-		};
-		if !samples.is_empty() {
-			let _ = sink.write_f32(&samples);
-		}
+		Ok(())
 	}
 
 	fn seek(&mut self, secs: f64) -> Result<Option<RgbaFrame>> {
-		if self.video_chunks.is_empty() {
-			return Ok(None);
-		}
-		let target_idx = ((secs.max(0.0) * f64::from(self.info.fps.max(1.0))).round() as usize)
-			.min(self.video_chunks.len() - 1);
-		let frame = self.decode_frame_at(target_idx)?;
-		self.next_video_index = target_idx + 1;
-		self.next_audio_index =
-			(self.next_video_index * self.audio_chunks.len()) / self.video_chunks.len().max(1);
-		Ok(Some(frame))
+		self.seek_frame((secs.max(0.0) * f64::from(self.info.fps)).round() as usize)
 	}
 
 	fn step_frame(&mut self, delta: i32) -> Result<Option<RgbaFrame>> {
-		if self.video_chunks.is_empty() {
-			return Ok(None);
-		}
-		let current_idx = self.next_video_index.saturating_sub(1) as isize;
-		let target_idx =
-			(current_idx + delta as isize).clamp(0, (self.video_chunks.len() - 1) as isize) as usize;
-		let frame = self.decode_frame_at(target_idx)?;
-		self.next_video_index = target_idx + 1;
-		self.next_audio_index =
-			(self.next_video_index * self.audio_chunks.len()) / self.video_chunks.len().max(1);
+		let current = self.next_video_index.saturating_sub(1);
+		self.seek_frame(current.saturating_add_signed(delta as isize))
+	}
+
+	fn seek_frame(&mut self, index: usize) -> Result<Option<RgbaFrame>> {
+		self.chunks.scan_to(&mut self.reader, index)?;
+		let index = index.min(self.chunks.video.len() - 1);
+		let frame = self.decode_frame_at(index)?;
+		self.next_video_index = index + 1;
+		self.next_audio_index = self.chunks.audio_position(self.next_video_index);
 		Ok(Some(frame))
 	}
 }
@@ -1373,6 +1405,7 @@ fn parse_avi_hdrl(
 	start: u64,
 	end: u64,
 	us_per_frame: &mut u32,
+	total_frames: &mut u32,
 	width: &mut u32,
 	height: &mut u32,
 	stream_idx: &mut usize,
@@ -1395,6 +1428,7 @@ fn parse_avi_hdrl(
 			let mut avih = [0u8; 40];
 			reader.read_exact(&mut avih)?;
 			*us_per_frame = u32::from_le_bytes([avih[0], avih[1], avih[2], avih[3]]);
+			*total_frames = u32::from_le_bytes([avih[16], avih[17], avih[18], avih[19]]);
 			*width = u32::from_le_bytes([avih[32], avih[33], avih[34], avih[35]]);
 			*height = u32::from_le_bytes([avih[36], avih[37], avih[38], avih[39]]);
 		} else if &fourcc == b"LIST" && size >= 4 {
@@ -1482,49 +1516,92 @@ fn parse_avi_strl(
 	Ok(())
 }
 
-fn index_avi_movi(
-	reader: &mut dyn ReadSeek,
-	start: u64,
-	end: u64,
+#[derive(Default)]
+struct AviChunks {
 	video_stream: usize,
 	audio_stream: Option<usize>,
-	video_chunks: &mut Vec<(u64, u32)>,
-	audio_chunks: &mut Vec<(u64, u32)>,
-) -> Result<()> {
-	let mut pos = start;
-	while pos + 8 <= end {
-		reader.seek(SeekFrom::Start(pos))?;
-		let Some((fourcc, size)) = read_chunk_header(reader)? else {
-			break;
-		};
-		let data_start = pos + 8;
-		let data_end = (data_start + u64::from(size)).min(end);
-		if &fourcc == b"LIST" && size >= 4 {
-			let mut list_type = [0u8; 4];
-			reader.read_exact(&mut list_type)?;
-			if &list_type == b"rec " {
-				index_avi_movi(
-					reader,
-					data_start + 4,
-					data_end,
-					video_stream,
-					audio_stream,
-					video_chunks,
-					audio_chunks,
-				)?;
+	video:        Vec<(u64, u32)>,
+	audio:        Vec<(u64, u32)>,
+	// Stack of movi and nested rec lists for progressive indexing.
+	pending:      Vec<std::ops::Range<u64>>,
+}
+
+impl AviChunks {
+	fn audio_position(&self, frame: usize) -> usize {
+		(frame as u64 * self.audio.len() as u64 / self.video.len() as u64) as usize
+	}
+
+	fn record(&mut self, id: [u8; 4], offset: u64, size: u32) {
+		if size == 0 || !id[0].is_ascii_digit() || !id[1].is_ascii_digit() {
+			return;
+		}
+		let sid = usize::from(id[0] - b'0') * 10 + usize::from(id[1] - b'0');
+		match &id[2..] {
+			b"dc" | b"db" if sid == self.video_stream => self.video.push((offset, size)),
+			b"wb" if Some(sid) == self.audio_stream => self.audio.push((offset, size)),
+			_ => {},
+		}
+	}
+
+	// AVI 1.0 index offsets address chunk headers relative to the "movi"
+	// tag. Older muxers use absolute offsets instead.
+	fn read_index(&mut self, reader: &mut dyn ReadSeek, size: u32) -> Result<()> {
+		if size > 64 << 20 || !size.is_multiple_of(16) {
+			return Err(AvError::Decode("invalid AVI index size".into()));
+		}
+		let movi = self.pending[0].clone();
+		let mut base = movi.start - 4;
+		for i in 0..size / 16 {
+			let mut entry = [0u8; 16];
+			reader.read_exact(&mut entry)?;
+			let offset = u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap()));
+			let len = u32::from_le_bytes(entry[12..].try_into().unwrap());
+			if i == 0 && offset == movi.start {
+				base = 0;
 			}
-		} else if size > 0 && fourcc[0].is_ascii_digit() && fourcc[1].is_ascii_digit() {
-			let sid = usize::from(fourcc[0] - b'0') * 10 + usize::from(fourcc[1] - b'0');
-			let tag = &fourcc[2..4];
-			if sid == video_stream && (tag == b"dc" || tag == b"db") {
-				video_chunks.push((data_start, size));
-			} else if audio_stream == Some(sid) && tag == b"wb" {
-				audio_chunks.push((data_start, size));
+			let data = base + offset + 8;
+			if data < movi.start + 8 || data + u64::from(len) > movi.end {
+				return Err(AvError::Decode("invalid AVI index offset".into()));
+			}
+			self.record(entry[..4].try_into().unwrap(), data, len);
+		}
+		if !self.video.is_empty() {
+			self.pending.clear();
+		}
+		Ok(())
+	}
+
+	fn scan_to(&mut self, reader: &mut dyn ReadSeek, frame: usize) -> Result<()> {
+		while self.video.len() <= frame {
+			let Some(list) = self.pending.last_mut() else {
+				break;
+			};
+			if list.start + 8 > list.end {
+				self.pending.pop();
+				continue;
+			}
+			reader.seek(SeekFrom::Start(list.start))?;
+			let Some((id, size)) = read_chunk_header(reader)? else {
+				return Err(AvError::Decode("truncated AVI chunk".into()));
+			};
+			let data = list.start + 8;
+			let end = data + u64::from(size);
+			if end > list.end {
+				return Err(AvError::Decode("invalid AVI chunk size".into()));
+			}
+			list.start = end + u64::from(size & 1);
+			if &id == b"LIST" && size >= 4 {
+				let mut kind = [0u8; 4];
+				reader.read_exact(&mut kind)?;
+				if &kind == b"rec " {
+					self.pending.push(data + 4..end);
+				}
+			} else {
+				self.record(id, data, size);
 			}
 		}
-		pos = data_start + u64::from(size) + u64::from(size & 1);
+		Ok(())
 	}
-	Ok(())
 }
 
 // =================================================================================================
@@ -2076,6 +2153,210 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(&white10[0..4], &[255, 255, 255, 255]);
+	}
+
+	#[test]
+	fn stream_avi_uses_tail_index_for_poster_and_seek() {
+		use std::io;
+
+		use crate::StreamSource;
+
+		// Insert a sparse region before frame 1. Reading the intervening
+		// chunk headers rather than the idx1 at EOF must fail.
+		const GAP: usize = 32 << 20;
+		struct Movie {
+			head: Vec<u8>,
+			tail: Vec<u8>,
+		}
+		impl StreamSource for Movie {
+			fn len(&self) -> u64 {
+				(self.head.len() + GAP + self.tail.len()) as u64
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+				let at = offset as usize;
+				if at < self.head.len() {
+					let n = buf.len().min(self.head.len() - at);
+					buf[..n].copy_from_slice(&self.head[at..at + n]);
+					buf[n..].fill(0);
+				} else {
+					assert!(at >= self.head.len() + GAP, "scanned the movie body");
+					let start = at - self.head.len() - GAP;
+					buf.copy_from_slice(&self.tail[start..start + buf.len()]);
+				}
+				Ok(buf.len())
+			}
+		}
+
+		let frames = [
+			solid_jpeg(16, 16, Rgba8::new(240, 20, 20, 255)),
+			solid_jpeg(16, 16, Rgba8::new(20, 20, 240, 255)),
+		];
+		let mut head = synth_mjpeg_avi(16, 16, 2, &frames).to_vec();
+		let movi = head.windows(4).position(|w| w == b"movi").unwrap();
+		let second = movi + 12 + frames[0].len().next_multiple_of(2);
+		let mut tail = head.split_off(second);
+		let second_offset = (second + GAP - movi) as u32;
+		let movi_len = second_offset + tail.len() as u32;
+		head[movi - 4..movi].copy_from_slice(&movi_len.to_le_bytes());
+		tail.extend_from_slice(b"idx1\x20\0\0\0");
+		for (off, frame) in [4, second_offset].into_iter().zip(frames) {
+			tail.extend_from_slice(b"00dc\x10\0\0\0");
+			tail.extend_from_slice(&off.to_le_bytes());
+			tail.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+		}
+		let riff_len = (head.len() + GAP + tail.len() - 8) as u32;
+		head[4..8].copy_from_slice(&riff_len.to_le_bytes());
+		let source = MediaSource::stream(Arc::new(Movie { head, tail }), Some("avi".into()));
+		let player = VideoPlayer::open(source, true, None).unwrap();
+		assert_eq!(player.state().duration_secs, Some(1.0));
+		let (seq, poster) = player.latest_frame().unwrap();
+		assert!(sample_center_rgb(&poster)[0] > 200);
+		player.seek(0.5);
+		let (_, frame) = wait_for_seq(&player, seq + 1);
+		assert_eq!(frame.pts_secs(), 0.5);
+		assert!(sample_center_rgb(&frame)[2] > 200);
+	}
+
+	#[test]
+	fn stream_unindexed_avi_delivers_large_trailing_pcm_before_eof() {
+		// A single chunk following the last frame. Three-channel PCM makes
+		// a power-of-two byte window split a sample frame.
+		const SIZE: u32 = (16 << 20) + 2;
+		struct Tail;
+		impl crate::StreamSource for Tail {
+			fn len(&self) -> u64 {
+				u64::from(SIZE) + 8
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+				buf.fill(0x40);
+				if offset == 0 {
+					buf[..4].copy_from_slice(b"01wb");
+					buf[4..8].copy_from_slice(&SIZE.to_le_bytes());
+				}
+				Ok(buf.len())
+			}
+		}
+		struct Meter(u64);
+		impl AudioSink for Meter {
+			fn sample_rate(&self) -> u32 {
+				48_000
+			}
+
+			fn channels(&self) -> u16 {
+				3
+			}
+
+			fn write_f32(
+				&mut self,
+				samples: &[f32],
+			) -> std::result::Result<(), stencil_platform::audio::AudioError> {
+				assert!(samples.len().is_multiple_of(3) && samples.len() <= 32 << 10);
+				assert!((0.25..0.26).contains(&samples[0]));
+				self.0 += samples.len() as u64 / 3;
+				Ok(())
+			}
+
+			fn set_volume(&mut self, _: f32) {}
+
+			fn pause(&mut self) {}
+
+			fn resume(&mut self) {}
+
+			fn flush(&mut self) {
+				self.0 = 0;
+			}
+
+			fn played_frames(&self) -> u64 {
+				self.0
+			}
+		}
+
+		let mut movie = AviStream {
+			reader:           Box::new(StreamReader::new(Arc::new(Tail))),
+			video_codec:      AviVideoCodec::Mjpeg,
+			chunks:           AviChunks {
+				video: vec![(0, 1)],
+				audio_stream: Some(1),
+				pending: std::iter::once(0..u64::from(SIZE) + 8).collect(),
+				..Default::default()
+			},
+			audio_format:     Some(AviAudioFormat {
+				format_tag:      1,
+				channels:        3,
+				sample_rate:     48_000,
+				bits_per_sample: 16,
+			}),
+			audio_sink:       Some(Box::new(Meter(0))),
+			next_video_index: 1,
+			next_audio_index: 0,
+			info:             VideoInfo::default(),
+		};
+		for _ in 0..2 {
+			assert!(movie.next_video_frame(true, 0.5).unwrap().is_none());
+			assert_eq!(movie.audio_sink.as_ref().unwrap().played_frames(), u64::from(SIZE) / 6);
+		}
+	}
+
+	#[test]
+	fn stream_unindexed_avi_opens_before_a_stalled_seek_and_closes_without_waiting() {
+		struct Movie {
+			bytes:   Vec<u8>,
+			reading: flume::Sender<()>,
+			gate:    flume::Receiver<()>,
+		}
+
+		impl crate::StreamSource for Movie {
+			fn len(&self) -> u64 {
+				self.bytes.len() as u64
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+				if offset >= 512 << 10 {
+					let _ = self.reading.try_send(());
+					self
+						.gate
+						.recv_timeout(Duration::from_secs(5))
+						.map_err(std::io::Error::other)?;
+				}
+				(&self.bytes[offset as usize..]).read(buf)
+			}
+		}
+
+		let frames = [
+			solid_jpeg(16, 16, Rgba8::new(240, 20, 20, 255)),
+			solid_jpeg(16, 16, Rgba8::new(20, 20, 240, 255)),
+		];
+		let mut bytes = synth_mjpeg_avi(16, 16, 2, &frames).to_vec();
+		let movi = bytes.windows(4).position(|w| w == b"movi").unwrap();
+		let second = movi + 12 + frames[0].len().next_multiple_of(2);
+		let mut junk = b"JUNK\0\0\x08\0".to_vec();
+		junk.resize(8 + (512 << 10), 0);
+		bytes.splice(second..second, junk);
+		let len = bytes.len() as u32;
+		bytes[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+		bytes[movi - 4..movi].copy_from_slice(&(len - movi as u32).to_le_bytes());
+		let (reading, started) = flume::bounded(1);
+		let (release, gate) = flume::bounded(1);
+		let source =
+			MediaSource::stream(Arc::new(Movie { bytes, reading, gate }), Some("avi".into()));
+		let player = VideoPlayer::open(source, true, None).unwrap();
+		assert!(sample_center_rgb(&player.latest_frame().unwrap().1)[0] > 200);
+		player.seek(0.5);
+		started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+		let (closed, done) = flume::bounded(1);
+		let closer = Builder::new("av-test-close", Qos::User)
+			.spawn(move || {
+				drop(player);
+				let _ = closed.send(());
+			})
+			.unwrap();
+		let result = done.recv_timeout(Duration::from_secs(2));
+		let _ = release.send(());
+		closer.join().unwrap();
+		result.expect("closing waited on a range read");
 	}
 
 	#[test]

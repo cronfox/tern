@@ -241,8 +241,16 @@ impl CodeView {
 		motion: Motion,
 		extend: bool,
 	) {
+		if matches!(motion, Motion::DocStart | Motion::DocEnd)
+			&& self.document_edge(doc, matches!(motion, Motion::DocEnd), extend)
+		{
+			return;
+		}
 		let sels = select::motion(&doc.text, &mut self.text.map, &self.sels, motion, extend);
 		self.set_selections(ui, doc, sels);
+		if matches!(motion, Motion::Up | Motion::Down) {
+			self.page_motion(doc, matches!(motion, Motion::Down));
+		}
 	}
 
 	/// ⇞/⇟ (`down`): moves the carets a viewport of rows less one of overlap
@@ -266,6 +274,7 @@ impl CodeView {
 			self.set_offset((after as f64 - before as f64).mul_add(h, self.offset()));
 		}
 		self.set_selections(ui, doc, sels);
+		self.page_motion(doc, down);
 	}
 
 	/// The link or path at byte `at` ([`link_at`]) with the viewport box of
@@ -543,6 +552,9 @@ impl CodeView {
 		end: bool,
 	) {
 		self.clear_wheel();
+		if self.document_edge(doc, end, false) {
+			return;
+		}
 		let to = if end { self.max_offset() } else { 0.0 };
 		let dy = to - self.offset();
 		self.scroll_px(ui, doc, 0.0, dy);
@@ -653,6 +665,7 @@ impl CodeView {
 		let before = self.offset();
 		let target = before + dy;
 		self.set_offset(target);
+		self.page_travel(dy);
 		let hit_end = (dy < 0.0 && target < 0.0) || (dy > 0.0 && target > self.max_offset());
 		if dx != 0.0 {
 			let max_x = self.max_x(doc);
@@ -2541,6 +2554,7 @@ fn wheel(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 					.push(dx, ui.now, view.scroll.x, view.max_x(doc));
 			}
 			if dy != 0.0 {
+				view.page_travel(dy);
 				view
 					.scroll
 					.wheel_y
@@ -2673,7 +2687,11 @@ fn bar_down(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 			Some(Hit::Mark(i)) => view.jump(ui, doc, i),
 			Some(Hit::Track(at)) => {
 				let page = f64::from(view.text.size[1]) - view.row_h();
-				let dy = if at < view.offset() { -page } else { page };
+				let dy = if at < view.rail_extent(doc).1 {
+					-page
+				} else {
+					page
+				};
 				view.scroll_px(ui, doc, 0.0, dy);
 				false
 			},
@@ -2698,7 +2716,20 @@ fn bar_move(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 			return;
 		};
 		view.clear_wheel();
-		view.set_offset(off);
+		let span = view.rail_extent(doc).0 - f64::from(view.text.size[1]);
+		if let Some(size) = view.pages.as_ref().map(|page| page.size())
+			&& span > 0.0
+		{
+			let at = if off >= span {
+				u64::MAX
+			} else {
+				(off / span * size as f64) as u64
+			};
+			view.page_navigation();
+			view.pages.as_mut().unwrap().target = Some(crate::paged::PageTarget::Jump(at));
+		} else {
+			view.set_offset(off);
+		}
 		view.show_bar(ui);
 		view.layout(ui, doc);
 	});

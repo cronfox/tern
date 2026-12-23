@@ -1132,6 +1132,155 @@ fn normalize_paths() {
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn seek_member_preserves_encryption_and_entry_limits() {
+	use std::io::Cursor;
+
+	let data = b"private";
+	for bytes in
+		[pack_zip_zipcrypto("one", data, "pass"), pack_zip_winzip_aes128("one", data, "pass")]
+	{
+		let mut file = Cursor::new(bytes);
+		let mut read = |password: Option<&str>, limits| {
+			seek::read(&mut file, "example.zip", Some("one"), password, limits)
+		};
+		assert!(matches!(read(None, Limits::DEFAULT), Err(Error::PasswordRequired)));
+		assert!(matches!(read(Some("no"), Limits::DEFAULT), Err(Error::WrongPassword)));
+		assert!(matches!(
+			read(Some("pass"), Limits { max_entry_size: 6, ..Limits::DEFAULT }),
+			Err(Error::TooLarge(_))
+		));
+		assert!(matches!(
+			read(Some("pass"), Limits::DEFAULT),
+			Ok(seek::Output::Member(bytes)) if bytes == data
+		));
+	}
+	let mut file = Cursor::new(pack_rar5("one", data, Some("pass"), true));
+	assert!(matches!(
+		seek::read(&mut file, "example.rar", None, None, Limits::DEFAULT),
+		Err(Error::PasswordRequired)
+	));
+	assert!(matches!(
+		seek::read(&mut file, "example.rar", None, Some("pass"), Limits::DEFAULT),
+		Ok(seek::Output::Listing { entries, .. }) if entries[0].path == "one"
+	));
+}
+
+#[test]
+fn seek_unnamed_stream_uses_one_stable_member_name() {
+	let mut file = std::io::Cursor::new(gzip::tests::pack(b"raw payload", None));
+	let name = "/tmp/report.txt.gz";
+	let listing = seek::read(&mut file, name, None, None, Limits::DEFAULT).unwrap();
+	let seek::Output::Listing { entries, .. } = listing else {
+		panic!("expected metadata")
+	};
+	assert_eq!(entries[0].path, "report.txt");
+	let member = seek::read(&mut file, name, Some("report.txt"), None, Limits::DEFAULT).unwrap();
+	assert!(matches!(member, seek::Output::Member(bytes) if bytes == b"raw payload"));
+	assert!(matches!(
+		seek::read(&mut file, name, Some("missing"), None, Limits::DEFAULT),
+		Err(Error::NotFound(_))
+	));
+}
+
+#[test]
+fn seek_signatures_override_misleading_archive_suffixes() {
+	use std::io::Cursor;
+	let mut iso = Cursor::new(pack_iso(&[("README.TXT", b"hello")]));
+	assert!(matches!(
+		seek::read(&mut iso, "renamed.tar", None, None, Limits::DEFAULT),
+		Ok(seek::Output::Listing { format: Format::Iso, entries }) if entries.len() == 1
+	));
+	let mut bytes = vec![0; 4096];
+	bytes.extend(ZipBuilder::new().stored("readme", b"ok").finish(b""));
+	let mut zip = Cursor::new(bytes);
+	assert!(matches!(
+		seek::read(&mut zip, "renamed.tar", Some("readme"), None, Limits::DEFAULT),
+		Ok(seek::Output::Member(data)) if data == b"ok"
+	));
+}
+
+#[test]
+fn seek_does_not_open_a_file_hidden_by_a_later_symlink() {
+	use std::io::Cursor;
+	let mut zip = ZipBuilder::new()
+		.stored("item", b"hidden")
+		.stored("item", b"target")
+		.finish(b"");
+	let last = zip.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+	zip[last + 40..last + 42].copy_from_slice(&0o120_777u16.to_le_bytes());
+	let mut tar = ::tar::Builder::new(Vec::new());
+	for (ty, data) in [
+		(::tar::EntryType::Regular, b"hidden".as_slice()),
+		(::tar::EntryType::Symlink, b"".as_slice()),
+	] {
+		let mut header = ::tar::Header::new_gnu();
+		header.set_size(data.len() as u64);
+		header.set_entry_type(ty);
+		if ty == ::tar::EntryType::Symlink {
+			header.set_link_name("target").unwrap();
+		}
+		header.set_cksum();
+		tar.append_data(&mut header, "item", data).unwrap();
+	}
+	for bytes in [zip, tar.into_inner().unwrap()] {
+		let mut file = Cursor::new(bytes);
+		assert!(matches!(
+			seek::read(&mut file, "archive", None, None, Limits::DEFAULT),
+			Ok(seek::Output::Listing { entries, .. })
+				if entries[1].kind == EntryKind::Symlink && entries[1].link_target.as_deref() == Some("target")
+		));
+		assert!(matches!(
+			seek::read(&mut file, "archive", Some("item"), None, Limits::DEFAULT),
+			Err(Error::NotFound(_))
+		));
+	}
+}
+
+#[test]
+fn seek_skips_unselected_zip_and_tar_payloads() {
+	use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+	struct Counted(Cursor<Vec<u8>>, usize);
+	impl Seek for Counted {
+		fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+			self.0.seek(to)
+		}
+	}
+	impl Read for Counted {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			let n = self.0.read(buf)?;
+			self.1 += n;
+			Ok(n)
+		}
+	}
+
+	let data = vec![0x55; 1 << 20];
+	let zip = ZipBuilder::new()
+		.zip64()
+		.descriptor()
+		.stored("large", &data)
+		.deflated("small", b"read me")
+		.finish(b"comment");
+	let tar = pack_tar(&[("large", &data), ("small", b"read me")]);
+	for bytes in [zip, tar] {
+		let mut file = Counted(Cursor::new(bytes), 0);
+		// The index may describe more than can be extracted; the selected
+		// payload still has to fit both limits.
+		let limits = Limits { max_total_size: 1024, ..Limits::DEFAULT };
+		let listing = seek::read(&mut file, "unnamed", None, None, limits).unwrap();
+		assert!(matches!(listing, seek::Output::Listing { entries, .. }
+			if entries[0].size == 1 << 20 && entries[1].path == "small"));
+		let member = seek::read(&mut file, "unnamed", Some("small"), None, limits).unwrap();
+		assert!(matches!(member, seek::Output::Member(data) if data == b"read me"));
+		assert!(matches!(
+			seek::read(&mut file, "unnamed", Some("large"), None, limits),
+			Err(Error::TooLarge(_))
+		));
+		assert!(file.1 < 1 << 19, "read {} bytes including unselected data", file.1);
+	}
+}
+
+#[test]
 fn archive_zip_lists_entries_finds_and_reads() {
 	let repeated = b"hello world! ".repeat(64);
 	let bytes = ZipBuilder::new()

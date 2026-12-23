@@ -120,6 +120,203 @@ fn wheel(app: &mut App, dx: f32, dy: f32, precise: bool) {
 	});
 }
 
+fn window(
+	offset: u64,
+	size: u64,
+	text: &str,
+	focus: std::ops::Range<usize>,
+	line: u64,
+) -> crate::paged::TextPage {
+	crate::paged::TextPage {
+		offset,
+		size,
+		text: Rope::from(text),
+		focus,
+		first_line: Some(line),
+		..Default::default()
+	}
+}
+
+#[test]
+fn paged_document_jumps_searches_and_follows_the_tail() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	app.doc.borrow_mut().meta.read_only = Some("log".into());
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	let size = 3_u64 << 30;
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.begin_pages(ui, size);
+		view.install_page(ui, doc, Landing::Jump, window(0, size, "head\n", 0..0, 0));
+	});
+	app.code
+		.command(&mut app.ui, EditCommand::MoveDocEnd { extend: false });
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Jump(u64::MAX))));
+		let tail = "line\n".repeat(100);
+		view.install_page(ui, doc, Landing::Jump, window(size - 500, size, &tail, 500..500, 900));
+		assert_eq!(view.facts(doc).line, 1001);
+		assert!(matches!(view.refresh_target(doc, size + 12), PageTarget::Jump(u64::MAX)));
+		view.goto(ui, doc, 550, Some(3));
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Goto(549, 2))));
+		view.search(ui, doc, "unseen", false, false);
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Find { from, back: false, .. }) if from == size));
+		view.find_step(ui, doc, true);
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Find { back: true, .. })));
+	});
+}
+
+#[test]
+fn paged_scroll_preserves_the_selection_and_absolute_search_offset() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let page = "one\ntwo\n".repeat(128);
+		view.begin_pages(ui, 100_000);
+		view.install_page(ui, doc, Landing::Find, window(8000, 100_000, &page, 516..519, 2000));
+		view.install_page(ui, doc, Landing::Scroll, window(8304, 100_000, &page, 212..212, 2076));
+		let selected = view.selections().primary();
+		assert_eq!(selected.range(), 212..215);
+		assert_eq!(doc.text.text(selected.range()), "two");
+		assert_eq!(view.facts(doc).line, 2130);
+		view.search(ui, doc, "two", true, false);
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Find { from: 8516, .. })));
+		assert!(matches!(view.refresh_target(doc, 100), PageTarget::Jump(u64::MAX)));
+	});
+}
+
+#[test]
+fn paged_utf16_preserves_absolute_scope_and_columns_across_recentering() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let mut page = window(8000, 100_000, "a𐐀two", 5..8, 900);
+		page.utf16 = true;
+		page.first_column = 70_000;
+		view.begin_pages(ui, 100_000);
+		view.install_page(ui, doc, Landing::Find, page);
+		assert_eq!(view.absolute_byte(doc, 5), 8006);
+		assert_eq!(view.local_byte(doc, 8006), 5);
+		assert_eq!(view.facts(doc).col, 70_006);
+		view.search(ui, doc, "two", true, false);
+		view.search.find.flip(ui, crate::find::FindOption::Within);
+		let mut next = window(8002, 100_000, "𐐀two", 4..7, 900);
+		next.utf16 = true;
+		view.install_page(ui, doc, Landing::Find, next);
+		view.find_changed(ui, doc);
+		let Some(PageTarget::Find { query, from, .. }) = view.take_page_target() else {
+			panic!("missing search");
+		};
+		assert_eq!(from, 8006);
+		assert_eq!(query.within, Some(8006..8012));
+	});
+}
+
+#[test]
+fn paged_wide_records_refill_both_axes_even_when_the_page_fits() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 900.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let text = format!("{}\n", "x".repeat(4095)).repeat(16);
+		view.begin_pages(ui, 300_000);
+		view.install_page(ui, doc, Landing::Jump, window(0, 300_000, &text, 0..0, 0));
+		assert!(view.refill_target(doc).is_none());
+		view.scroll_by(ui, doc, 0.0, 25.0);
+		assert!(matches!(view.refill_target(doc), Some(PageTarget::Scroll(i)) if i >= 60_000));
+		let giant = format!("header\n{}", "文".repeat(21_840));
+		view.install_page(ui, doc, Landing::Jump, window(0, 300_000, &giant, 0..0, 0));
+		view.scroll_by(ui, doc, 1_000_000.0, 0.0);
+		assert!(matches!(view.refill_target(doc), Some(PageTarget::Scroll(i)) if i > 60_000));
+	});
+}
+
+#[test]
+fn paged_shift_home_selects_to_start_and_late_refill_cannot_pull_view_away() {
+	use crate::paged::Landing;
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let page = "hello\n".repeat(100);
+		view.begin_pages(ui, 100_000);
+		view.install_page(ui, doc, Landing::Jump, window(0, 100_000, &page, 5..5, 0));
+	});
+	app.code
+		.command(&mut app.ui, EditCommand::MoveDocStart { extend: true });
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		assert_eq!(view.selections().primary().range(), 0..5);
+		view.scroll_by(ui, doc, 0.0, 1400.0);
+		let prior = view.viewport_byte(doc);
+		view.scroll_by(ui, doc, 0.0, -1400.0);
+		let late = window(250, 100_000, "different rows", 0..0, 40);
+		assert!(!view.accept_scroll(doc, prior, &late));
+		assert_eq!(view.viewport_byte(doc), 0);
+	});
+}
+
+#[test]
+fn paged_shift_end_keeps_the_source_anchor_for_copy() {
+	use crate::paged::Landing;
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.begin_pages(ui, 100_000);
+		view.install_page(ui, doc, Landing::Jump, window(0, 100_000, "hello", 2..2, 0));
+	});
+	app.code
+		.command(&mut app.ui, EditCommand::MoveDocEnd { extend: true });
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let _ = view.take_page_target();
+		view.install_page(ui, doc, Landing::Jump, window(99_996, 100_000, "tail", 4..4, 8500));
+		assert_eq!(view.page_selection(doc).range(), 2..100_000);
+		view.copy(ui, doc);
+		assert_eq!(view.take_page_copy(), Some(2..100_000));
+	});
+}
+
+#[test]
+fn paged_page_down_reaches_past_a_window_shorter_than_the_view() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 900.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		let text = format!("{}\n", "x".repeat(4095)).repeat(16);
+		view.begin_pages(ui, 300_000);
+		view.install_page(ui, doc, Landing::Jump, window(0, 300_000, &text, 0..0, 0));
+	});
+	app.code
+		.command(&mut app.ui, EditCommand::PageDown { extend: false });
+	app.code.with(&mut app.ui, |_, view, doc| {
+		assert!(matches!(view.refill_target(doc), Some(PageTarget::Scroll(65536))));
+	});
+}
+
+#[test]
+fn paged_relative_jump_waits_for_the_distant_gutter() {
+	use crate::paged::{Landing, PageTarget};
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.begin_pages(ui, 100_000);
+		let mut page = window(8000, 100_000, "a\nb\nc", 2..2, 0);
+		page.first_line = None;
+		view.install_page(ui, doc, Landing::Jump, page);
+		view.submit_goto(ui, doc, "+5:3");
+		assert!(view.take_page_target().is_none());
+		view.set_page_origin(ui, Some((4000, 0)));
+		assert!(matches!(view.take_page_target(), Some(PageTarget::Goto(4006, 2))));
+	});
+}
+
 #[test]
 fn wheel_glides_both_axes_reverses_and_finishes_at_the_target() {
 	let text = format!("{}\n", "wide ".repeat(80)).repeat(100);

@@ -63,6 +63,8 @@ pub struct VimContext {
 	pub visible_lines: usize,
 	/// System clipboard text, if available (for `"+p` / `"*p`).
 	pub clipboard:     Option<String>,
+	/// The rope is only a window; ask the host to resolve global motions.
+	pub paged:         bool,
 }
 
 impl Default for VimContext {
@@ -74,6 +76,7 @@ impl Default for VimContext {
 			first_line:    0,
 			visible_lines: 30,
 			clipboard:     None,
+			paged:         false,
 		}
 	}
 }
@@ -92,7 +95,21 @@ pub enum ScrollCmd {
 	Lines(i32),
 }
 
-/// Undo / redo / jump-list host action.
+/// A global motion that cannot be resolved against a single window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageMotion {
+	/// One-based line (`gg`, `:number`, counted `G`), or the last line (`G`).
+	Line(Option<usize>),
+	/// Advance through matches of [`VimState::search`].
+	Search {
+		/// Direction of this motion, reversed for `N`.
+		dir:   SearchDir,
+		/// Number of matches to advance.
+		count: usize,
+	},
+}
+
+/// Undo, redo and navigation delegated to the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAction {
 	/// `u`: undo `count` steps.
@@ -103,6 +120,8 @@ pub enum HostAction {
 	JumpBack,
 	/// `⌃I`: jump forward in the global jump list.
 	JumpForward,
+	/// Resolve a motion outside the loaded window.
+	Page(PageMotion),
 }
 
 /// Result returned by [`VimState::handle_key`].
@@ -117,7 +136,7 @@ pub struct VimOutcome {
 	pub sels:       Option<Selections>,
 	/// Viewport scroll command (`zz`/`zt`/`zb`, `⌃D`/`⌃U`, `⌃F`/`⌃B`).
 	pub scroll:     Option<ScrollCmd>,
-	/// Host action (`u`, `⌃R`, `⌃O`, `⌃I`).
+	/// Host action (`u`, `⌃R`, `⌃O`, `⌃I`, paged navigation).
 	pub action:     Option<HostAction>,
 	/// Ex command for the host (`:w`, `:q`, `:wq`, `:e`, `:vs`, `:sp`, `:set`,
 	/// `:noh`).
@@ -343,6 +362,38 @@ impl VimState {
 	#[must_use]
 	pub const fn search(&self) -> &SearchState {
 		&self.search
+	}
+
+	/// Inclusive anchor and moving end before a page change. A visual
+	/// selection's displayed end is exclusive and may not be its head.
+	#[must_use]
+	pub fn visual_span(&self) -> Option<(usize, usize)> {
+		self
+			.mode
+			.is_visual()
+			.then_some((self.visual.anchor, self.visual.head))
+	}
+
+	/// Place a global motion after the host has rebased its visual anchor.
+	#[must_use]
+	pub fn land_motion(&mut self, rope: &Rope, at: usize, anchor: Option<usize>) -> Selections {
+		let at = clamp_normal(rope, at);
+		if let Some(anchor) = anchor
+			&& self.mode.is_visual()
+		{
+			let block_eol = self.visual.block_eol;
+			self.visual = VisualState::start(rope, anchor);
+			self.visual.block_eol = block_eol;
+			self.visual.move_head(rope, at, true);
+			build_selections(rope, self.mode, &self.visual)
+		} else {
+			Selections::caret(at)
+		}
+	}
+
+	/// Report failure after the entire document has been searched.
+	pub fn search_not_found(&mut self) {
+		self.message = Some((format!("E486: Pattern not found: {}", self.search.pattern), true));
 	}
 
 	/// Resets mode to Normal (clearing pending operators/counts/cmdline).
@@ -611,6 +662,7 @@ impl VimState {
 	) -> VimOutcome {
 		if stroke.is_cancel() {
 			self.mode = VimMode::Normal;
+			self.count = None;
 			self.cmdline.clear();
 			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
@@ -618,6 +670,7 @@ impl VimState {
 			VimKey::Backspace => {
 				if self.cmdline.pop().is_none() {
 					self.mode = VimMode::Normal;
+					self.count = None;
 				}
 				VimOutcome { handled: true, ..VimOutcome::default() }
 			},
@@ -635,7 +688,7 @@ impl VimState {
 						} else {
 							SearchDir::Backward
 						};
-						self.execute_search(&line, dir, false, rope, sels)
+						self.execute_search(line, dir, ctx.paged, rope, sels)
 					},
 				}
 			},
@@ -657,6 +710,11 @@ impl VimState {
 		let cur = sels.primary().head.min(rope.len());
 		let cur_line = rope.byte_to_line(cur);
 		let res = ex::execute(line, rope, cur_line, self.last_visual, &ctx.eol);
+		if ctx.paged
+			&& let Some(line) = res.jump
+		{
+			return self.page_motion(PageMotion::Line(Some(line)));
+		}
 		if let Some(msg) = res.message {
 			self.message = Some((msg, res.error));
 		}
@@ -669,7 +727,7 @@ impl VimState {
 		if let Some(cs) = &res.changes {
 			self.on_changes(cs);
 		}
-		let jump_from = if res.jump {
+		let jump_from = if res.jump.is_some() {
 			self.marks.set_last_jump(cur);
 			Some(cur)
 		} else {
@@ -687,28 +745,38 @@ impl VimState {
 		}
 	}
 
+	fn page_motion(&mut self, motion: PageMotion) -> VimOutcome {
+		self.clear_pending();
+		self.goal_col = None;
+		VimOutcome { handled: true, action: Some(HostAction::Page(motion)), ..VimOutcome::default() }
+	}
+
 	fn execute_search(
 		&mut self,
-		pattern: &str,
+		pattern: String,
 		dir: SearchDir,
-		whole_word: bool,
+		paged: bool,
 		rope: &Rope,
 		sels: &Selections,
 	) -> VimOutcome {
-		let pat = if pattern.is_empty() {
-			self.search.pattern.clone()
-		} else {
-			pattern.clone_into(&mut self.search.pattern);
+		let count = self.count.take().unwrap_or(1);
+		if !pattern.is_empty() {
+			self.search.pattern = pattern;
 			self.search.dir = dir;
-			self.search.whole_word = whole_word;
-			pattern.to_owned()
-		};
-		if pat.is_empty() {
+			self.search.whole_word = false;
+		}
+		if self.search.pattern.is_empty() {
 			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
 		self.search.highlight = true;
+		if paged {
+			self.search.dir = dir;
+			return self.page_motion(PageMotion::Search { dir, count });
+		}
 		let cur = sels.primary().head.min(rope.len());
-		if let Some(hit) = motion::search_next(rope, cur, &pat, dir, self.search.whole_word, 1) {
+		if let Some(hit) =
+			motion::search_next(rope, cur, &self.search.pattern, dir, self.search.whole_word, 1)
+		{
 			self.marks.set_last_jump(cur);
 			VimOutcome {
 				handled: true,
@@ -717,9 +785,35 @@ impl VimState {
 				..VimOutcome::default()
 			}
 		} else {
-			self.message = Some((format!("E486: Pattern not found: {pat}"), true));
+			self.search_not_found();
 			VimOutcome { handled: true, ..VimOutcome::default() }
 		}
+	}
+
+	/// Keep full line addresses on large files, but still bound work for
+	/// repeated motions/operators once the command is known.
+	fn count_digit(&mut self, stroke: KeyStroke, paged: bool) -> bool {
+		let ch = stroke.plain_char();
+		if self.prefix.is_none()
+			&& let Some(digit @ '0'..='9') = ch
+			&& (digit != '0' || self.count.is_some())
+		{
+			let n = self
+				.count
+				.unwrap_or(0)
+				.saturating_mul(10)
+				.saturating_add(digit as usize - '0' as usize);
+			self.count = Some(if paged && self.pending_op.is_none() {
+				n
+			} else {
+				n.min(100_000)
+			});
+			return true;
+		}
+		if paged && !matches!(ch, Some('g' | 'G')) {
+			self.count = self.count.map(|n| n.min(100_000));
+		}
+		false
 	}
 
 	fn handle_normal(
@@ -744,24 +838,12 @@ impl VimState {
 
 		let cur = clamp_normal(rope, sels.primary().head);
 
-		// 1. Resolve active multi-key prefix first.
+		// Count digits only outside a multi-key prefix (e.g. `f2`).
+		if self.count_digit(stroke, ctx.paged) {
+			return VimOutcome { handled: true, ..VimOutcome::default() };
+		}
 		if let Some(prefix) = self.prefix.take() {
 			return self.resolve_normal_prefix(prefix, stroke, rope, cur, ctx);
-		}
-
-		// 2. Count digits (`1`-`9`, and `0` when count already started).
-		if let Some(ch @ '0'..='9') = stroke.plain_char()
-			&& (ch != '0' || self.count.is_some())
-		{
-			let digit = (ch as usize) - ('0' as usize);
-			let next = self
-				.count
-				.unwrap_or(0)
-				.saturating_mul(10)
-				.saturating_add(digit)
-				.min(100_000);
-			self.count = Some(next);
-			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
 
 		// 3. Ctrl chords.
@@ -897,8 +979,8 @@ impl VimState {
 		}
 
 		// 7. Motions (work in both Normal and OperatorPending).
-		if let Some(m) = self.try_char_motion(ch, rope, cur, ctx) {
-			return self.finish_motion(m, rope, cur, ctx);
+		if let Some(out) = self.try_char_motion(ch, rope, cur, ctx) {
+			return out;
 		}
 
 		// If an operator was pending and the key wasn't a valid motion/textobj,
@@ -969,15 +1051,17 @@ impl VimState {
 				self.cmdline.clear();
 				VimOutcome { handled: true, ..VimOutcome::default() }
 			},
-			'/' => {
+			'/' | '?' => {
+				let count = self.count.take();
 				self.clear_pending();
-				self.mode = VimMode::CommandLine(CmdPrompt::SearchForward);
-				self.cmdline.clear();
-				VimOutcome { handled: true, ..VimOutcome::default() }
-			},
-			'?' => {
-				self.clear_pending();
-				self.mode = VimMode::CommandLine(CmdPrompt::SearchBackward);
+				if ctx.paged {
+					self.count = count;
+				}
+				self.mode = VimMode::CommandLine(if ch == '/' {
+					CmdPrompt::SearchForward
+				} else {
+					CmdPrompt::SearchBackward
+				});
 				self.cmdline.clear();
 				VimOutcome { handled: true, ..VimOutcome::default() }
 			},
@@ -1223,11 +1307,16 @@ impl VimState {
 					SearchDir::Backward
 				};
 				if let Some(word) = motion::word_under_cursor(rope, cur) {
-					self.search.pattern.clone_from(&word);
+					self.search.pattern = word;
 					self.search.dir = dir;
 					self.search.whole_word = true;
 					self.search.highlight = true;
-					if let Some(hit) = motion::search_next(rope, cur, &word, dir, true, count) {
+					if ctx.paged {
+						return self.page_motion(PageMotion::Search { dir, count });
+					}
+					if let Some(hit) =
+						motion::search_next(rope, cur, &self.search.pattern, dir, true, count)
+					{
 						self.marks.set_last_jump(cur);
 						return VimOutcome {
 							handled: true,
@@ -1236,7 +1325,7 @@ impl VimState {
 							..VimOutcome::default()
 						};
 					}
-					self.message = Some((format!("E486: Pattern not found: {word}"), true));
+					self.search_not_found();
 				}
 				VimOutcome { handled: true, ..VimOutcome::default() }
 			},
@@ -1271,6 +1360,9 @@ impl VimState {
 			PendingPrefix::G => match ch {
 				'g' => {
 					let count = self.count.take();
+					if ctx.paged && self.pending_op.is_none() {
+						return self.page_motion(PageMotion::Line(Some(count.unwrap_or(1))));
+					}
 					let m = motion::goto_first_line(rope, count);
 					self.finish_motion(m, rope, cur, ctx)
 				},
@@ -1589,26 +1681,11 @@ impl VimState {
 		let mode = self.mode;
 		let head = clamp_normal(rope, self.visual.head);
 
-		// Handle pending prefix inside Visual mode (`g`, `f`/`F`/`t`/`T`,
-		// `i`/`a`, `"`).
+		if self.count_digit(stroke, ctx.paged) {
+			return VimOutcome { handled: true, ..VimOutcome::default() };
+		}
 		if let Some(prefix) = self.prefix.take() {
 			return self.resolve_visual_prefix(prefix, stroke, rope, head, ctx);
-		}
-
-		// Count digits.
-		if let Some(ch @ '0'..='9') = stroke.plain_char()
-			&& (ch != '0' || self.count.is_some())
-		{
-			let digit = (ch as usize) - ('0' as usize);
-			self.count = Some(
-				self
-					.count
-					.unwrap_or(0)
-					.saturating_mul(10)
-					.saturating_add(digit)
-					.min(100_000),
-			);
-			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
 
 		// Ctrl chords in Visual.
@@ -1755,8 +1832,8 @@ impl VimState {
 		{
 			self.visual.block_eol = false;
 		}
-		if let Some(m) = self.try_char_motion(ch, rope, head, ctx) {
-			return self.extend_visual(m, rope);
+		if let Some(out) = self.try_char_motion(ch, rope, head, ctx) {
+			return out;
 		}
 		VimOutcome { handled: true, ..VimOutcome::default() }
 	}
@@ -1782,6 +1859,9 @@ impl VimState {
 			PendingPrefix::G => match ch {
 				'g' => {
 					let count = self.count.take();
+					if ctx.paged {
+						return self.page_motion(PageMotion::Line(Some(count.unwrap_or(1))));
+					}
 					let m = motion::goto_first_line(rope, count);
 					self.extend_visual(m, rope)
 				},
@@ -2054,7 +2134,7 @@ impl VimState {
 		rope: &Rope,
 		cur: usize,
 		ctx: &VimContext,
-	) -> Option<MotionResult> {
+	) -> Option<VimOutcome> {
 		let for_change = self.pending_op.is_some_and(|p| p.op == Operator::Change);
 		let raw_count = self.count;
 		let count = self.peek_total_count();
@@ -2109,6 +2189,9 @@ impl VimState {
 			},
 			'G' => {
 				self.goal_col = None;
+				if ctx.paged && self.pending_op.is_none() {
+					return Some(self.page_motion(PageMotion::Line(raw_count)));
+				}
 				let target_line = raw_count.or_else(|| self.pending_op.and_then(|p| p.count));
 				motion::goto_last_line(rope, target_line)
 			},
@@ -2147,6 +2230,9 @@ impl VimState {
 					self.search.dir.flip()
 				};
 				self.search.highlight = true;
+				if ctx.paged && self.pending_op.is_none() {
+					return Some(self.page_motion(PageMotion::Search { dir, count }));
+				}
 				let hit = motion::search_next(
 					rope,
 					cur,
@@ -2164,7 +2250,11 @@ impl VimState {
 			_ => return None,
 		};
 		self.count = None;
-		Some(m)
+		Some(if self.mode.is_visual() {
+			self.extend_visual(m, rope)
+		} else {
+			self.finish_motion(m, rope, cur, ctx)
+		})
 	}
 
 	fn handle_ctrl_scroll(
@@ -2471,6 +2561,7 @@ impl VimState {
 		let mut last_clipboard = None;
 		let mut last_scroll = None;
 		let mut last_ex = None;
+		let mut last_page = None;
 		let mut steps = 0usize;
 
 		'outer: for _ in 0..count.max(1) {
@@ -2497,6 +2588,9 @@ impl VimState {
 						}
 						if out.ex.is_some() {
 							last_ex = out.ex;
+						}
+						if let Some(HostAction::Page(motion)) = out.action {
+							last_page = Some(motion);
 						}
 					},
 					RecordedEvent::InsertText(text) => {
@@ -2545,6 +2639,7 @@ impl VimState {
 			sels: Some(work_sels),
 			scroll: last_scroll,
 			ex: last_ex,
+			action: last_page.map(HostAction::Page),
 			clipboard: last_clipboard,
 			needs_edit: has_changes,
 			..VimOutcome::default()

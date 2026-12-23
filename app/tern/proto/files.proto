@@ -8,6 +8,33 @@ syntax = "proto3";
 
 package tern.files;
 
+import "archive.proto";
+import "hex.proto";
+import "text_pages.proto";
+
+// A read-only computation on the host. The answer uses Reply.Bytes, with
+// offsets and size relative to the result, not the underlying file. Only
+// the first piece is pushed; request the next one with the same id.
+message FileView {
+  uint64 id = 1;
+  string path = 2;
+  oneof op {
+    ArchiveRequest archive = 3;
+    HexRequest hex = 4;
+    TextRequest text = 5;
+    // Number of peaks to return in Waveform.
+    uint32 waveform = 6;
+    // Byte offset of the next piece of a previously requested result.
+    uint64 next = 7;
+    // The viewer went away before requesting the last piece.
+    bool cancel = 8;
+  }
+}
+
+message Waveform {
+  repeated float peaks = 1;
+}
+
 // A file's state on disk, as the hub last read or wrote it.
 message Disk {
   // Modification time, nanoseconds since the Unix epoch.
@@ -198,6 +225,8 @@ message Request {
     string path = 2;
     // A missing file opens as a new, empty buffer (saving creates it).
     bool create = 3;
+    // Refuse large files before sending text; the viewer pages them.
+    bool paged = 4;
   }
   // Pick up a file again after the link dropped, from the last version the
   // window saw.
@@ -376,6 +405,7 @@ message Request {
     WorkspaceSymbols workspace_symbols = 21;
     EndWorkspaceSymbols end_workspace_symbols = 22;
     Thumbnail thumbnail = 23;
+    FileView view = 24;
   }
 }
 

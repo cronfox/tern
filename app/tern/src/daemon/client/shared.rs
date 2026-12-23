@@ -723,11 +723,17 @@ impl Shared {
 		}
 	}
 
-	/// Whether a sync request made for connection `generation` may still go
+	/// The connection that owns newly opened views and pane syncs.
+	#[cfg(native)]
+	pub(super) fn pull_generation(&self) -> u64 {
+		self.meta.pull_gen.load(Ordering::Relaxed)
+	}
+
+	/// Whether a request bound to connection `generation` may still go
 	/// out: the link has not dropped since.
 	#[cfg(native)]
 	pub(in crate::daemon) fn pull_current(&self, generation: u64) -> bool {
-		self.meta.pull_gen.load(Ordering::Relaxed) == generation
+		self.pull_generation() == generation
 	}
 
 	/// Queue readiness after publishing the payload, before the batch wake.

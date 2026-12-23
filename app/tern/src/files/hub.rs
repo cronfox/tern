@@ -837,14 +837,18 @@ enum Msg {
 	/// An open's path was resolved.
 	Resolved {
 		/// The connection.
-		conn:   u64,
+		conn:      u64,
 		/// Its request id.
-		id:     u64,
+		id:        u64,
 		/// The canonical path, and whether the file exists.
-		result: Result<(PathBuf, bool), Error>,
+		result:    Result<(PathBuf, bool), Error>,
 		/// The note it is (its id), for a `note:` path.
-		note:   Option<String>,
+		note:      Option<String>,
+		/// An on-disk file the window prefers to page rather than replicate.
+		page_size: Option<u64>,
 	},
+	/// A worker finished a read-only file operation.
+	Viewed { conn: u64, id: u64, result: io::Result<Bytes> },
 	/// Write what is not on disk yet, then say so.
 	Flush(Sender<()>),
 	/// Delete orphaned notes: every one but these ids.
@@ -1257,6 +1261,8 @@ struct Conn {
 	access: Access,
 	/// Where its replies go.
 	sink:   Sink,
+	/// Results too large for one reply, released on disconnect.
+	views:  super::views::Answers,
 }
 
 /// The hub thread's state.
@@ -1458,6 +1464,7 @@ impl State {
 				]
 			})
 			.flatten()
+			.chain(self.conns.values().filter_map(|c| c.views.deadline()))
 			.min()
 	}
 
@@ -1465,6 +1472,9 @@ impl State {
 	/// journals and notes, and drops expired buffers.
 	fn timers(&mut self) {
 		let now = Instant::now();
+		for conn in self.conns.values_mut() {
+			conn.views.expire(now);
+		}
 		let settled: Vec<u64> = self
 			.files
 			.iter()
@@ -1517,14 +1527,27 @@ impl State {
 		let _span = tracing::trace_span!("file_hub_message").entered();
 		match msg {
 			Msg::Join(conn, access, sink) => {
-				self.conns.insert(conn, Conn { access, sink });
+				self
+					.conns
+					.insert(conn, Conn { access, sink, views: super::views::Answers::default() });
 			},
 			Msg::Leave(conn) => self.leave(conn),
 			Msg::Request(conn, request) => self.request(conn, request),
 			Msg::QuerySnapshot(path, tx) => {
 				let _ = tx.send(self.query_snapshot(&path));
 			},
-			Msg::Resolved { conn, id, result, note } => self.resolved(conn, id, result, note),
+			Msg::Resolved { conn, id, result, note, page_size } => {
+				self.resolved(conn, id, result, note, page_size)
+			},
+			Msg::Viewed { conn, id, result } => {
+				if let Some(client) = self.conns.get_mut(&conn) {
+					let reply = match result {
+						Ok(bytes) => client.views.start(id, bytes),
+						Err(error) => Reply::Failed { id, error: error.into() },
+					};
+					client.sink.send(reply);
+				}
+			},
 			Msg::Reconcile(keep) => self.reconcile(keep),
 			Msg::Flush(done) => {
 				self.flush();
@@ -1722,7 +1745,23 @@ impl State {
 			return;
 		};
 		match request {
-			Request::Open { id, path, create } => self.open(conn, id, &path, create),
+			Request::Open { id, path, create, paged } => self.open(conn, id, &path, create, paged),
+			Request::View { id, path, op } => {
+				use pb::files::file_view::Op;
+				let Some(client) = self.conns.get_mut(&conn) else {
+					return;
+				};
+				match op {
+					Op::Next(offset) => return sink.send(client.views.next(id, offset)),
+					Op::Cancel(_) => return client.views.cancel(id),
+					_ => {},
+				}
+				let tx = self.tx.clone();
+				self.pool.run(move || {
+					let result = super::views::compute(&expand_home(&path), op);
+					let _ = tx.send(Msg::Viewed { conn, id, result });
+				});
+			},
 			Request::Resume { id, path, handle, replica, version } => {
 				self.resume(conn, id, &path, handle, replica, version);
 			},
@@ -2215,7 +2254,7 @@ impl State {
 
 	/// Resolves `path` on a worker (a note's file is created on its first
 	/// open), then opens it for `conn`.
-	fn open(&self, conn: u64, id: u64, path: &str, create: bool) {
+	fn open(&self, conn: u64, id: u64, path: &str, create: bool, paged: bool) {
 		let tx = self.tx.clone();
 		if path.starts_with(NOTE_PREFIX) {
 			let Some(note) = note_id(path).map(str::to_owned) else {
@@ -2234,7 +2273,7 @@ impl State {
 				if let Err(error) = &result {
 					tracing::warn!(id, path = %file.display(), error = %error, "cannot resolve file to open");
 				}
-				let _ = tx.send(Msg::Resolved { conn, id, result, note: Some(note) });
+				let _ = tx.send(Msg::Resolved { conn, id, result, note: Some(note), page_size: None });
 			});
 			return;
 		}
@@ -2244,7 +2283,15 @@ impl State {
 			if let Err(error) = &result {
 				tracing::warn!(id, path = %path.display(), error = %error, "cannot resolve file to open");
 			}
-			let _ = tx.send(Msg::Resolved { conn, id, result, note: None });
+			let page_size = if paged && let Ok((canonical, true)) = &result {
+				std::fs::metadata(canonical)
+					.ok()
+					.filter(|m| m.is_file() && m.len() > stencil_code::limits::FULL)
+					.map(|m| m.len())
+			} else {
+				None
+			};
+			let _ = tx.send(Msg::Resolved { conn, id, result, note: None, page_size });
 		});
 	}
 
@@ -2263,6 +2310,7 @@ impl State {
 		id: u64,
 		result: Result<(PathBuf, bool), Error>,
 		note: Option<String>,
+		page_size: Option<u64>,
 	) {
 		let Some(access) = self.conns.get(&conn).map(|c| c.access) else {
 			return;
@@ -2273,6 +2321,16 @@ impl State {
 				return self.send(conn, Reply::Failed { id, error });
 			},
 		};
+		// Never bypass an unsaved buffer, even when its file grew on disk.
+		if let Some(size) = page_size
+			&& self
+				.paths
+				.get(&path)
+				.and_then(|h| self.files.get(h))
+				.is_none_or(Entry::is_clean)
+		{
+			return self.send(conn, Reply::Failed { id, error: Error::TooLarge(size) });
+		}
 		let replica = self.replica();
 		if let Some(&handle) = self.paths.get(&path) {
 			let entry = self.files.get_mut(&handle).expect("paths name open files");
@@ -2566,7 +2624,7 @@ impl State {
 					.any(|r| r.id == replica && r.conn.is_none())
 		});
 		if !live {
-			self.open(conn, id, path, true);
+			self.open(conn, id, path, true, false);
 			return;
 		}
 		let entry = self.files.get_mut(&handle).expect("checked above");

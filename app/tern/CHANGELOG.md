@@ -13,6 +13,11 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Remote audio and video can start playing and seek without downloading the whole file first
+- Files on remote hosts: browse archives, large logs and hex data without waiting for a full download or hitting the 2 GiB text limit
+
 ## 1.0.3
 
 ### Added

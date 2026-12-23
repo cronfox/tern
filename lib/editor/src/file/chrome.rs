@@ -331,6 +331,9 @@ impl FileView {
 			}
 			self.tick_data(ui, Some(doc));
 		} else {
+			if text && self.fed.paged.is_some() {
+				more |= self.tick_text_pages(ui, now, window);
+			}
 			self.tick_data(ui, None);
 		}
 		if let Some((md_root, out)) = md_out {

@@ -425,7 +425,9 @@ pub use client::{
 #[cfg(native)]
 pub use discover::{Peer, PeerSource, discover};
 #[cfg(native)]
-pub use origin::FileAsk;
+pub(crate) use origin::FileDemand;
+#[cfg(native)]
+pub use origin::{FileAsk, MediaUrl};
 #[cfg(native)]
 pub use pages::PageProxy;
 #[cfg(native)]

@@ -123,8 +123,9 @@ pub struct EmbeddedPreview {
 	waker:      stencil_thread::Wake,
 	/// The file currently shown (`None` when showing a folder or empty state).
 	pub target: Option<FileRef>,
-	/// A streamed remote audio/video file for the native player.
-	copy:       Option<file::LocalCopy>,
+	/// Retained across mode switches (e.g. archive → hex).
+	#[cfg(native)]
+	remote:     Option<Arc<crate::files::reader::Reader>>,
 	/// An explicit choice takes precedence over a newly detected default.
 	mode:       Option<Mode>,
 	/// Detected `stencil_code::Kind`.
@@ -183,7 +184,8 @@ impl EmbeddedPreview {
 			doc: Rc::new(RefCell::new(None)),
 			waker,
 			target: None,
-			copy: None,
+			#[cfg(native)]
+			remote: None,
 			mode: None,
 			kind: Kind::Code,
 			seq: 0,
@@ -205,7 +207,10 @@ impl EmbeddedPreview {
 	pub fn clear(&mut self, ui: &mut UiDocument) {
 		self.seq += 1;
 		self.target = None;
-		self.copy = None;
+		#[cfg(native)]
+		{
+			self.remote = None;
+		}
 		self.ready = None;
 		self.reading = None;
 		*self.doc.borrow_mut() = None;
@@ -249,7 +254,10 @@ pub fn show_file(app: &mut Tern, pane_id: u64, target: &FileRef) {
 		let pv = &mut view.preview;
 		pv.seq += 1;
 		pv.target = Some(target.clone());
-		pv.copy = None;
+		#[cfg(native)]
+		{
+			pv.remote = None;
+		}
 		pv.mode = None;
 		pv.kind = kind;
 		*pv.doc.borrow_mut() = None;
@@ -322,13 +330,37 @@ pub fn set_mode(app: &mut Tern, pane_id: u64, mode: Mode) {
 	{
 		pv.mode = Some(mode);
 		let doc = pv.doc.borrow();
-		handle.with_view(ui, |ui, fv| fv.set_mode(ui, doc.as_ref(), mode));
+		handle.with_view(ui, |ui, fv| {
+			fv.set_mode(ui, doc.as_ref(), mode);
+			#[cfg(native)]
+			if let Some(reader) = &pv.remote {
+				file::show_remote(ui, fv, reader, None);
+			}
+		});
 	}
 }
 
 /// Polls completed byte fetches, off-thread decode jobs, and `FileView::tick`
 /// for Explorer block `pane_id`. Returns whether more frames are needed.
 pub fn tick(app: &mut Tern, pane_id: u64, window: bool) -> bool {
+	#[cfg(native)]
+	if let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::explorer::ExplorerView>(pane_id)
+		&& view.preview.remote.as_ref().is_some_and(|r| r.stale())
+		&& view
+			.preview
+			.target
+			.as_ref()
+			.is_some_and(|file| app.files.reaches(file.host))
+		&& let Some(file) = view.preview.target.take()
+	{
+		let mode = view.preview.mode;
+		show_file(app, pane_id, &file);
+		if let Some(mode) = mode {
+			set_mode(app, pane_id, mode);
+		}
+	}
 	// Drain off-thread `Prepare` decode job.
 	let ready = app
 		.stage
@@ -406,21 +438,26 @@ fn on_fetched(
 	};
 	let bytes = match data {
 		file::PreviewData::Bytes(bytes) => bytes,
-		file::PreviewData::Player(copy) => {
+		file::PreviewData::Player => {
+			if let Some(handle) = app
+				.stage
+				.registered::<crate::view::explorer::ExplorerView>(pane_id)
+				.and_then(|v| v.preview.view)
+			{
+				handle.with_view(&mut app.ui, |ui, fv| fv.show_media_path(ui, &target.path));
+			}
+			return set_status(app, pane_id, Load::Ready, None);
+		},
+		#[cfg(native)]
+		file::PreviewData::Remote(reader) => {
 			if let Some(v) = app
 				.stage
 				.registered_mut::<crate::view::explorer::ExplorerView>(pane_id)
 			{
-				v.preview.copy = copy;
-				let path = v
-					.preview
-					.copy
-					.as_ref()
-					.map_or(target.path.as_path(), file::LocalCopy::path)
-					.to_path_buf();
 				if let Some(handle) = v.preview.view {
-					handle.with_view(&mut app.ui, |ui, fv| fv.show_media_path(ui, &path));
+					handle.with_view(&mut app.ui, |ui, fv| file::show_remote(ui, fv, &reader, None));
 				}
+				v.preview.remote = Some(reader);
 			}
 			return set_status(app, pane_id, Load::Ready, None);
 		},

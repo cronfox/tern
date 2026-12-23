@@ -352,6 +352,8 @@ enum Link {
 		client: Client,
 		/// Connected now.
 		up:     bool,
+		#[cfg(native)]
+		port:   Arc<super::reader::Port>,
 	},
 	/// A hub in this process (shared by its windows).
 	#[cfg(native)]
@@ -362,12 +364,16 @@ enum Link {
 		hub:  Arc<Hub>,
 		/// This window's connection to it.
 		conn: u64,
+		port: Arc<super::reader::Port>,
 	},
 }
 
 #[cfg(native)]
 impl Drop for Link {
 	fn drop(&mut self) {
+		match self {
+			Self::Daemon { port, .. } | Self::Hub { port, .. } => port.down(),
+		}
 		if let Self::Hub { hub, conn, .. } = self {
 			hub.leave(*conn);
 		}
@@ -414,6 +420,8 @@ enum Ticket {
 	Resume(u64),
 	/// Bytes of a file on a host, asked a window at a time.
 	Bytes(Reading),
+	/// Canceled after dispatch: the hub still owes the rest of this window.
+	Draining(HostId),
 	/// A preview PNG on a host and how many bytes have been accepted.
 	Thumbnail(HostId, u64),
 	/// A stat of a path on a host.
@@ -440,6 +448,7 @@ impl Ticket {
 	const fn read_on(&self) -> Option<HostId> {
 		match self {
 			Self::Bytes(Reading { host, .. })
+			| Self::Draining(host)
 			| Self::Thumbnail(host, _)
 			| Self::Stat(host)
 			| Self::Search(host)
@@ -472,6 +481,9 @@ struct Reading {
 	end:    u64,
 	/// A window was asked for and its last piece has not come.
 	asking: bool,
+	/// A loopback consumer can abandon the window before it is dispatched.
+	#[cfg(native)]
+	page:   Option<crate::daemon::remote::FileDemand>,
 }
 
 /// A request held until the window's own changes are acknowledged.
@@ -509,6 +521,8 @@ struct Doc {
 	clean:    Option<u64>,
 	/// Asked to create the file when missing.
 	create:   bool,
+	/// Replayed on reconnect only until a replica has opened.
+	paged:    bool,
 	/// The size loading, for progress.
 	total:    u64,
 	/// Requests waiting for the window's changes to be acknowledged.
@@ -590,12 +604,24 @@ impl Files {
 	pub fn connect(&mut self, host: HostId, client: &Client) {
 		self.disconnect(host);
 		let (id, outbox) = (self.ticket(), self.outbox.clone());
+		#[cfg(native)]
+		let port = Arc::new(super::reader::Port::default());
+		#[cfg(native)]
+		let worker = Arc::clone(&port);
 		client.set_files(Some(Arc::new(move |inbound| {
+			#[cfg(native)]
+			if worker.accepts(&inbound) {
+				return;
+			}
 			outbox.send((host, id, inbound)).ok();
 		})));
-		self
-			.links
-			.insert(host, Link::Daemon { id, client: client.clone(), up: true });
+		self.links.insert(host, Link::Daemon {
+			id,
+			client: client.clone(),
+			up: true,
+			#[cfg(native)]
+			port,
+		});
 		self.resume(host);
 	}
 
@@ -606,16 +632,21 @@ impl Files {
 	pub fn in_process(&mut self, host: HostId, hub: &Arc<Hub>) {
 		self.disconnect(host);
 		let (id, outbox, wake) = (self.ticket(), self.outbox.clone(), self.wake.clone());
+		let port = Arc::new(super::reader::Port::default());
+		let worker = Arc::clone(&port);
 		let conn = hub.attach(
 			Access::Edit,
 			Sink::Values(Arc::new(move |reply| {
-				outbox.send((host, id, Inbound::Reply(reply))).ok();
-				Wake::Later(wake.clone()).wake();
+				let inbound = Inbound::Reply(reply);
+				if !worker.accepts(&inbound) {
+					outbox.send((host, id, inbound)).ok();
+					Wake::Later(wake.clone()).wake();
+				}
 			})),
 		);
 		self
 			.links
-			.insert(host, Link::Hub { id, hub: Arc::clone(hub), conn });
+			.insert(host, Link::Hub { id, hub: Arc::clone(hub), conn, port });
 		self.resume(host);
 	}
 
@@ -672,6 +703,32 @@ impl Files {
 	/// buffer). The ticket names the document from now on; its
 	/// [`FileEvent::Meta`] and `Chunk`s follow, or [`FileEvent::Failed`].
 	pub fn open(&mut self, file: &FileRef, create: bool) -> u64 {
+		self.open_document(file, create, false)
+	}
+
+	/// File blocks can page a remote file. Document handles, explicitly
+	/// requested editing and local files still open normal replicas.
+	pub(crate) fn open_view(&mut self, file: &FileRef) -> u64 {
+		let paged = cfg!(native) && !crate::session::hosts::on_this_machine(file.host);
+		self.open_document(file, true, paged)
+	}
+
+	#[cfg(native)]
+	pub(crate) fn reader(
+		&self,
+		file: &FileRef,
+		size: u64,
+		head: Arc<[u8]>,
+	) -> Option<Arc<super::reader::Reader>> {
+		use super::reader::{Reader, Target};
+		let (port, target) = match self.links.get(&file.host)? {
+			Link::Daemon { client, port, .. } => (port, Target::Daemon(client.clone())),
+			Link::Hub { hub, conn, port, .. } => (port, Target::Hub(Arc::clone(hub), *conn)),
+		};
+		Reader::new(port, target, path_string(&file.path), size, head)
+	}
+
+	fn open_document(&mut self, file: &FileRef, create: bool, paged: bool) -> u64 {
 		let doc = self.ticket();
 		let path = path_string(&file.path);
 		self.docs.insert(doc, Doc {
@@ -682,14 +739,38 @@ impl Files {
 			sync: ot::Client::new(0),
 			clean: None,
 			create,
+			paged,
 			total: 0,
 			held: Vec::new(),
 			resuming: None,
 			refused: false,
 		});
 		self.tickets.insert(doc, Ticket::Open);
-		self.ask(file.host, doc, Request::Open { id: doc, path, create });
+		self.ask_open(file.host, doc, path, create, paged);
 		doc
+	}
+
+	/// Hosts predating paged opens would ignore the flag and start sending
+	/// gigabytes of text. On those links only, check the size first.
+	fn ask_open(&mut self, host: HostId, id: u64, path: String, create: bool, paged: bool) {
+		let request =
+			if paged && !self.supports_views(host) && !path.starts_with(super::wire::NOTE_PREFIX) {
+				Request::Stat { id, path }
+			} else {
+				Request::Open { id, path, create, paged }
+			};
+		self.ask(host, id, request);
+	}
+
+	pub(crate) fn supports_views(&self, host: HostId) -> bool {
+		match self.links.get(&host) {
+			Some(Link::Daemon { client, .. }) => {
+				client.level() >= crate::daemon::wire::FILE_VIEW_LEVEL
+			},
+			#[cfg(native)]
+			Some(Link::Hub { .. }) => true,
+			None => false,
+		}
 	}
 
 	/// Whether requests to host `host`'s hub go through now: it is linked
@@ -702,28 +783,58 @@ impl Files {
 	/// comes as [`FileEvent::Bytes`] pieces of at most 1 MiB, asked a
 	/// window at a time (see the module docs).
 	pub fn bytes(&mut self, file: &FileRef, range: Range<u64>) -> u64 {
+		self.queue_bytes(
+			file.host,
+			&file.path,
+			range,
+			#[cfg(native)]
+			None,
+		)
+	}
+
+	/// One window of an origin response, only while its consumer is waiting.
+	#[cfg(native)]
+	pub(crate) fn page_bytes(&mut self, host: HostId, ask: &crate::daemon::remote::FileAsk) -> u64 {
+		self.queue_bytes(host, Path::new(&ask.path), ask.range.clone(), Some(ask.demand.clone()))
+	}
+
+	fn queue_bytes(
+		&mut self,
+		host: HostId,
+		path: &Path,
+		range: Range<u64>,
+		#[cfg(native)] page: Option<crate::daemon::remote::FileDemand>,
+	) -> u64 {
 		let ticket = self.ticket();
 		self.tickets.insert(
 			ticket,
 			Ticket::Bytes(Reading {
-				host:   file.host,
-				path:   path_string(&file.path),
-				next:   range.start,
-				end:    range.end.max(range.start),
+				host,
+				path: path_string(path),
+				next: range.start,
+				end: range.end.max(range.start),
 				asking: false,
+				#[cfg(native)]
+				page,
 			}),
 		);
-		self.ask_reads(file.host);
+		self.ask_reads(host);
 		ticket
 	}
 
 	/// Stops read `ticket` ([`Self::bytes`]): no more of it is asked for,
 	/// and what still comes of the window in flight is dropped.
 	pub fn cancel_bytes(&mut self, ticket: u64) {
-		if let Some(Ticket::Bytes(reading)) = self.tickets.get(&ticket) {
-			let host = reading.host;
-			self.tickets.remove(&ticket);
-			self.ask_reads(host);
+		if let Some(state) = self.tickets.get_mut(&ticket)
+			&& let Ticket::Bytes(reading) = state
+		{
+			// Cancellation does not buy another slot. The hub cannot stop
+			// a window already issued, and queued siblings may cancel next.
+			if reading.asking {
+				*state = Ticket::Draining(reading.host);
+			} else {
+				self.tickets.remove(&ticket);
+			}
 		}
 	}
 
@@ -734,14 +845,16 @@ impl Files {
 			let mut asking = 0;
 			let mut waiting: Option<u64> = None;
 			for (&ticket, t) in &self.tickets {
-				if let Ticket::Bytes(reading) = t
-					&& reading.host == host
-				{
-					if reading.asking {
-						asking += 1;
-					} else if waiting.is_none_or(|w| ticket < w) {
-						waiting = Some(ticket);
-					}
+				match t {
+					Ticket::Draining(owner) if *owner == host => asking += 1,
+					Ticket::Bytes(reading) if reading.host == host => {
+						if reading.asking {
+							asking += 1;
+						} else if waiting.is_none_or(|w| ticket < w) {
+							waiting = Some(ticket);
+						}
+					},
+					_ => {},
 				}
 			}
 			let Some(ticket) = waiting.filter(|_| asking < READS_IN_FLIGHT) else {
@@ -750,6 +863,11 @@ impl Files {
 			let Some(Ticket::Bytes(reading)) = self.tickets.get_mut(&ticket) else {
 				return;
 			};
+			#[cfg(native)]
+			if reading.page.as_ref().is_some_and(|page| !page.wanted()) {
+				self.fail(ticket, Error::Io(String::from("the file request was canceled")));
+				continue;
+			}
 			let len = reading.end.saturating_sub(reading.next).min(READ_WINDOW);
 			let request =
 				Request::Bytes { id: ticket, path: reading.path.clone(), offset: reading.next, len };
@@ -1056,6 +1174,9 @@ impl Files {
 	/// Ends request `ticket` with `error`.
 	fn fail(&mut self, ticket: u64, error: Error) {
 		let what = self.tickets.remove(&ticket);
+		if matches!(what, Some(Ticket::Draining(_))) {
+			return;
+		}
 		if matches!(what, Some(Ticket::LspQuery(_))) {
 			self.events.push(FileEvent::LspQueryResponse {
 				ticket,
@@ -1108,7 +1229,8 @@ impl Files {
 		let host = d.host;
 		let old = d.handle.take();
 		d.resuming = Some(ticket);
-		let request = Request::Open { id: ticket, path: d.path.clone(), create: d.create };
+		let request =
+			Request::Open { id: ticket, path: d.path.clone(), create: d.create, paged: false };
 		if let Some(handle) = old {
 			self.by_handle.remove(&(host, handle));
 		}
@@ -1300,8 +1422,7 @@ impl Files {
 		for doc in docs {
 			let d = &self.docs[&doc];
 			let Some(handle) = d.handle else {
-				let request = Request::Open { id: doc, path: d.path.clone(), create: d.create };
-				self.ask(host, doc, request);
+				self.ask_open(host, doc, d.path.clone(), d.create, d.paged);
 				continue;
 			};
 			let ticket = self.ticket();
@@ -1470,6 +1591,13 @@ impl Files {
 						}
 						*received = end;
 					},
+					Some(Ticket::Draining(owner)) if *owner == host => {
+						if last {
+							self.tickets.remove(&id);
+							self.ask_reads(host);
+						}
+						return;
+					},
 					Some(Ticket::Bytes(reading)) if reading.host == host => {
 						// A window's last piece: the read goes on with the next,
 						// unless it reached the end asked for or the file's.
@@ -1505,6 +1633,27 @@ impl Files {
 					.push(FileEvent::Bytes { ticket: id, offset, bytes, size, last });
 			},
 			Reply::Stat { id, path, stat } => match self.tickets.get(&id) {
+				Some(Ticket::Open)
+					if self
+						.docs
+						.get(&id)
+						.is_some_and(|d| d.host == host && d.paged) =>
+				{
+					if let Ok(stat) = &stat
+						&& stat.kind == super::wire::EntryKind::File
+						&& stat.size > stencil_code::limits::FULL
+					{
+						self.fail(id, Error::TooLarge(stat.size));
+					} else {
+						let d = &self.docs[&id];
+						self.ask(host, id, Request::Open {
+							id,
+							path: d.path.clone(),
+							create: d.create,
+							paged: false,
+						});
+					}
+				},
 				Some(Ticket::Stat(_)) => {
 					self.tickets.remove(&id);
 					self.events.push(FileEvent::Stat { ticket: id, path, stat });
@@ -1588,6 +1737,7 @@ impl Files {
 			Reply::Failed { id, error } => {
 				let doc = match self.tickets.get(&id) {
 					Some(Ticket::Resume(doc)) => Some(*doc),
+					Some(ticket) if ticket.read_on().is_some_and(|owner| owner != host) => return,
 					Some(_) => None,
 					None => return,
 				};
@@ -1719,5 +1869,72 @@ impl Doc {
 	fn dirty(&self) -> bool {
 		!self.path.starts_with(super::wire::NOTE_PREFIX)
 			&& (self.clean != Some(self.sync.version()) || !self.sync.is_synced())
+	}
+}
+
+#[cfg(all(test, desktop))]
+mod read_tests {
+	use super::*;
+	use crate::{
+		daemon::{client::recording, wire as daemon},
+		session::hosts::LOCAL,
+	};
+
+	#[test]
+	fn canceled_windows_hold_their_slots_until_the_last_piece_or_failure() {
+		let (client, sent) = recording(daemon::VERSION, None);
+		let mut files = Files::new();
+		files.connect(LOCAL, &client);
+		let file = FileRef::local("texture.bin");
+		let issued = || {
+			sent
+				.lock()
+				.iter()
+				.filter_map(|request| match request {
+					daemon::Request::File(Request::Bytes { id, .. }) => Some(*id),
+					_ => None,
+				})
+				.collect::<Vec<_>>()
+		};
+		let reads: Vec<_> = (0..5).map(|_| files.bytes(&file, 0..u64::MAX)).collect();
+		for &ticket in &reads {
+			files.cancel_bytes(ticket);
+		}
+		let next = files.bytes(&file, 0..1);
+		let after = files.bytes(&file, 1..2);
+		assert_eq!(issued(), reads[..2]);
+		let piece = |offset, last| {
+			client.replay(daemon::Reply::File(Reply::Bytes {
+				id: reads[0],
+				offset,
+				bytes: bytes::Bytes::from_static(b"x"),
+				size: 10,
+				last,
+			}))
+		};
+		piece(0, false);
+		assert_eq!(files.poll().count(), 0);
+		assert_eq!(issued(), reads[..2]);
+		piece(1, true);
+		assert_eq!(files.poll().count(), 0);
+		assert_eq!(issued(), [reads[0], reads[1], next]);
+		client.replay(daemon::Reply::File(Reply::Failed { id: reads[1], error: Error::NotFound }));
+		assert_eq!(files.poll().count(), 0);
+		assert_eq!(issued(), [reads[0], reads[1], next, after]);
+
+		files.cancel_bytes(next);
+		files.disconnect(LOCAL);
+		let failed = files
+			.poll()
+			.filter_map(|event| match event {
+				FileEvent::Failed { ticket, .. } => Some(ticket),
+				_ => None,
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(failed, [after]);
+		files.connect(LOCAL, &client);
+		let fresh = files.bytes(&file, 0..1);
+		let fresh2 = files.bytes(&file, 1..2);
+		assert_eq!(&issued()[4..], &[fresh, fresh2]);
 	}
 }

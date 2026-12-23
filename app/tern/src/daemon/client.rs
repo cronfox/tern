@@ -3085,20 +3085,41 @@ impl Client {
 		localhost: RemoteLocalhost,
 	) -> Option<stencil_webview::WebAddresses> {
 		let forward = localhost == RemoteLocalhost::Host && self.forwards();
+		self
+			.shared
+			.transport
+			.page_addresses(forward, &|| self.origin_wake())
+	}
+
+	/// A private HTTP URL for a native decoder to read one remote file.
+	/// Keep the grant alive through playback. A lost connection revokes
+	/// the grant; the next decoder must request a fresh one.
+	///
+	/// # Errors
+	/// Not a connected remote host, or the loopback server cannot start.
+	#[cfg(native)]
+	pub fn media_url(&self, path: &str) -> io::Result<crate::daemon::remote::MediaUrl> {
+		self
+			.shared
+			.transport
+			.media_url(path, &|| self.origin_wake())
+	}
+
+	/// May be installed by the first decoder worker or the first page.
+	#[cfg(native)]
+	fn origin_wake(&self) -> stencil_thread::Wake {
 		let shared = Arc::downgrade(&self.shared);
-		self.shared.transport.page_addresses(forward, &move || {
-			let shared = shared.clone();
-			stencil_thread::Wake::new(move || {
-				if let Some(shared) = shared.upgrade() {
-					shared.notify(Capability::Files);
-					shared.wake();
-				}
-			})
+		stencil_thread::Wake::new(move || {
+			if let Some(shared) = shared.upgrade() {
+				shared.notify(Capability::Files);
+				shared.wake();
+			}
 		})
 	}
 
-	/// The files the remote host's pages asked for since the last call: the
-	/// window reads each through the host's file hub and hands it back.
+	/// The files the remote host's pages or decoders asked for since the last
+	/// call: the window reads each through the host's file hub and hands it
+	/// back.
 	#[cfg(native)]
 	pub fn page_asks(&self) -> Vec<crate::daemon::remote::FileAsk> {
 		self.shared.transport.page_asks()
@@ -3274,6 +3295,22 @@ impl Client {
 	/// Sends the daemon's file hub `request`.
 	pub fn file(&self, request: crate::files::wire::Request) {
 		self.shared.send(&Request::File(request));
+	}
+
+	/// The connection a worker's file reader belongs to. Capture it when
+	/// opening the reader, not when a later seek reaches the send queue.
+	#[cfg(native)]
+	pub(crate) fn view_generation(&self) -> u64 {
+		self.shared.pull_generation()
+	}
+
+	/// A view's reads and queries die with their connection. Check now to
+	/// avoid encoding stale work, and again when the link dequeues it.
+	#[cfg(native)]
+	pub(crate) fn file_for_view(&self, request: crate::files::wire::Request, generation: u64) {
+		if self.shared.pull_current(generation) {
+			self.shared.send_gen(&Request::File(request), generation);
+		}
 	}
 
 	/// Whether the daemon's file hub (as its last welcome said) searches

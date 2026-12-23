@@ -1,6 +1,6 @@
 //! [`AudioView`]: the native GPU audio player (`Mode::Audio`).
 //!
-//! Opens audio streams off the UI thread via `stencil_code::work`, extracts a
+//! Opens audio streams off the UI thread, obtains a
 //! 240-bin waveform and embedded cover art, and renders a Geist Glass audio
 //! card with GPU waveform scrubbing, timecode readout, transport controls,
 //! speed/loop toggles, and an interactive volume slider.
@@ -12,11 +12,8 @@ use std::{
 	sync::Arc,
 };
 
-use stencil_av::{AudioInfo, AudioPlayer, MediaSource, extract_waveform};
-use stencil_code::{
-	MenuContext,
-	work::{self, Budget, Handle, Task},
-};
+use stencil_av::{AudioInfo, AudioPlayer, MediaSource, StreamSource, extract_waveform};
+use stencil_code::MenuContext;
 use stencil_color::Rgba;
 use stencil_icons::Icon;
 use stencil_kit::decorative_icon;
@@ -29,9 +26,9 @@ use stencil_ui::{
 };
 
 use super::{
-	CoverBitmap, VolumeBarPainted, VolumeBarState, decode_cover_art, file_display_name, format_rate,
-	format_sample_rate, format_time_pair, format_timecode, fraction_x, is_secondary_click,
-	media_extension, next_rate, set_button_icon, set_vol_drag,
+	CoverBitmap, MediaJob, PlaybackLease, VolumeBarPainted, VolumeBarState, decode_cover_art,
+	file_display_name, format_rate, format_sample_rate, format_time_pair, format_timecode,
+	fraction_x, is_secondary_click, media_extension, next_rate, set_button_icon, set_vol_drag,
 };
 use crate::{EditorAction, host::with_state};
 
@@ -45,51 +42,33 @@ enum AudioSourceKey {
 	None,
 	Path(PathBuf),
 	Bytes(Arc<[u8]>),
+	Stream(Arc<dyn StreamSource>),
 }
 
-/// Output of [`OpenAudioTask`].
 struct AudioOpenResult {
-	player:   Result<AudioPlayer, String>,
+	player:   AudioPlayer,
 	waveform: Vec<f32>,
 	cover:    Option<CoverBitmap>,
 }
 
-/// Background worker task opening [`AudioPlayer`], extracting its waveform, and
-/// decoding any embedded cover art.
-struct OpenAudioTask {
-	source:   MediaSource,
-	headless: bool,
-	wake:     Wake,
-	done:     bool,
-}
-
-impl Task for OpenAudioTask {
-	type Out = AudioOpenResult;
-
-	fn run(&mut self, _budget: &Budget, out: &mut Vec<Self::Out>) -> bool {
-		if !self.done {
-			self.done = true;
-			let player =
-				AudioPlayer::open(self.source.clone(), self.headless, Some(self.wake.clone()))
-					.map_err(|err| err.to_string());
-			let (waveform, cover) = match &player {
-				Ok(p) => {
-					let wf = extract_waveform(&self.source, WAVEFORM_BINS).unwrap_or_default();
-					let st = p.state();
-					let cov = st
-						.info
-						.metadata
-						.cover_art
-						.as_deref()
-						.and_then(decode_cover_art);
-					(wf, cov)
-				},
-				Err(_) => (Vec::new(), None),
-			};
-			out.push(AudioOpenResult { player, waveform, cover });
-		}
-		true
-	}
+fn open_audio(source: MediaSource, headless: bool, wake: Wake) -> Result<AudioOpenResult, String> {
+	let player =
+		AudioPlayer::open(source.clone(), headless, Some(wake)).map_err(|e| e.to_string())?;
+	let waveform = if matches!(source, MediaSource::Stream { .. }) {
+		// Publish the player first. Never decode an entire remote track
+		// locally just to draw the waveform.
+		Vec::new()
+	} else {
+		extract_waveform(&source, WAVEFORM_BINS).unwrap_or_default()
+	};
+	let cover = player
+		.state()
+		.info
+		.metadata
+		.cover_art
+		.as_deref()
+		.and_then(decode_cover_art);
+	Ok(AudioOpenResult { player, waveform, cover })
 }
 
 /// Shared state read by [`WaveformPainted`].
@@ -338,7 +317,9 @@ pub struct AudioView {
 	headless:      bool,
 	source_key:    AudioSourceKey,
 	name:          String,
-	opening:       Option<Handle<AudioOpenResult>>,
+	opening:       Option<MediaJob<AudioOpenResult>>,
+	lease:         Option<Arc<stencil_av::PlaybackScope>>,
+	waveform:      Option<MediaJob<Vec<f32>>>,
 	player:        Option<AudioPlayer>,
 	info:          Option<AudioInfo>,
 	error:         Option<String>,
@@ -493,6 +474,8 @@ impl AudioView {
 			source_key: AudioSourceKey::None,
 			name: String::new(),
 			opening: None,
+			lease: None,
+			waveform: None,
 			player: None,
 			info: None,
 			error: None,
@@ -573,9 +556,25 @@ impl AudioView {
 		self.open_source(doc, MediaSource::bytes(Arc::clone(bytes), ext), name.to_owned());
 	}
 
+	/// Opens a range-readable track. Repeated presentation of the same
+	/// source preserves playback, including a pending open.
+	pub fn show_stream(&mut self, doc: &mut Document, source: &Arc<dyn StreamSource>, name: &str) {
+		if let AudioSourceKey::Stream(prev) = &self.source_key
+			&& Arc::ptr_eq(prev, source)
+		{
+			return;
+		}
+		self.source_key = AudioSourceKey::Stream(source.clone());
+		self.open_source(
+			doc,
+			MediaSource::stream(source.clone(), media_extension(name)),
+			name.to_owned(),
+		);
+	}
+
 	/// Starts background opening of `source` after clearing any previous
 	/// playback state.
-	fn open_source(&mut self, doc: &mut Document, source: MediaSource, name: String) {
+	fn open_source(&mut self, doc: &mut Document, mut source: MediaSource, name: String) {
 		self.clear_active(doc);
 		self.name = name;
 		self.error = None;
@@ -606,28 +605,25 @@ impl AudioView {
 
 		let wake = self.waker.clone();
 		let headless = self.headless;
-		self.opening = Some(work::spawn(
-			OpenAudioTask { source, headless, wake: wake.clone(), done: false },
-			wake,
-		));
+		self.lease = PlaybackLease::bind(&mut source);
+		self.opening = Some(MediaJob::spawn(&self.waker, self.lease.is_some(), move || {
+			open_audio(source, headless, wake)
+		}));
 	}
 
 	/// Polls background open completion and live playback state; returns `true`
 	/// while loading or playing so the frame loop keeps advancing.
 	pub fn tick(&mut self, doc: &mut Document, _now: f64) -> bool {
-		let mut open_result = None;
-		if let Some(handle) = &self.opening {
-			let done = handle.drain(|res| open_result = Some(res));
-			if open_result.is_some() || done {
-				self.opening = None;
-			} else {
-				#[cfg(wasm)]
-				work::drive(doc);
-			}
-		}
-
-		if let Some(res) = open_result {
+		if let Some(res) = self.opening.as_ref().and_then(|job| job.poll(doc)) {
+			self.opening = None;
 			self.apply_open_result(doc, res);
+		}
+		if let Some(result) = self.waveform.as_ref().and_then(|job| job.poll(doc)) {
+			self.waveform = None;
+			if let Ok(bars) = result {
+				self.wave_state.borrow_mut().bars = bars;
+				doc.mark_paint(self.wave);
+			}
 		}
 
 		let Some(player) = &self.player else {
@@ -658,8 +654,7 @@ impl AudioView {
 		st.playing || self.opening.is_some()
 	}
 
-	/// True once background open and waveform extraction have finished (even
-	/// when paused).
+	/// True once the player is ready or failed. A remote waveform is optional.
 	pub const fn settled(&self) -> bool {
 		self.opening.is_none()
 	}
@@ -698,6 +693,8 @@ impl AudioView {
 
 	/// Drops the active player, open handle, and cover texture.
 	fn clear_active(&mut self, doc: &mut Document) {
+		self.lease = None;
+		self.waveform = None;
 		self.opening = None;
 		self.player = None;
 		if let Some((key, _)) = self.cover_state.borrow_mut().image.take() {
@@ -706,10 +703,17 @@ impl AudioView {
 	}
 
 	/// Applies the completed background open result to DOM and painters.
-	fn apply_open_result(&mut self, doc: &mut Document, res: AudioOpenResult) {
+	fn apply_open_result(&mut self, doc: &mut Document, res: Result<AudioOpenResult, String>) {
 		doc.remove_class(self.root, "loading");
-		match res.player {
-			Ok(player) => {
+		match res {
+			Ok(res) => {
+				let player = res.player;
+				if let AudioSourceKey::Stream(source) = &self.source_key {
+					let source = source.clone();
+					self.waveform = Some(MediaJob::spawn(&self.waker, true, move || {
+						Ok(source.waveform(WAVEFORM_BINS).unwrap_or_default())
+					}));
+				}
 				let st = player.state();
 				let info = st.info.clone();
 				self.duration_secs = st.duration_secs.or(info.duration_secs);
@@ -1164,4 +1168,85 @@ fn on_vol_hover(doc: &mut Document, root: NodeId, hovered: bool) {
 			doc.mark_paint(v.vol_bar);
 		}
 	});
+}
+
+#[cfg(all(test, native))]
+mod tests {
+	use std::{
+		io,
+		time::{Duration, Instant},
+	};
+
+	use super::*;
+
+	#[test]
+	fn stream_scrubs_before_waveform_and_keeps_position_when_shown_again() {
+		struct Track {
+			wav:     Vec<u8>,
+			started: flume::Sender<()>,
+			release: flume::Receiver<()>,
+		}
+		impl StreamSource for Track {
+			fn len(&self) -> u64 {
+				self.wav.len() as u64
+			}
+
+			fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+				io::Read::read(&mut &self.wav[offset as usize..], buf)
+			}
+
+			fn waveform(&self, bins: usize) -> io::Result<Vec<f32>> {
+				let _ = self.started.try_send(());
+				self
+					.release
+					.recv_timeout(Duration::from_secs(5))
+					.map_err(io::Error::other)?;
+				Ok(vec![0.75; bins])
+			}
+		}
+
+		// A second of 8 kHz mono PCM. The host waveform deliberately differs
+		// from the silent samples so decoding it on the client fails the test.
+		let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
+		wav.resize(16044, 0);
+		let (started, blocked) = flume::bounded(1);
+		let (resume, release) = flume::bounded(1);
+		let source: Arc<dyn StreamSource> = Arc::new(Track { wav, started, release });
+		let (tx, wake) = flume::unbounded();
+		let mut doc = Document::new();
+		let body = doc.body();
+		let handle = AudioView::mount(&mut doc, body, &Wake::Channel(tx));
+		handle.with(&mut doc, |doc, view| {
+			view.set_headless(true);
+			view.show_stream(doc, &source, "clip.wav");
+		});
+		let deadline = Instant::now() + Duration::from_secs(3);
+		let tick = |doc: &mut Document| {
+			wake.recv_deadline(deadline).unwrap();
+			handle.tick(doc, 0.0);
+		};
+		while !handle.get(&doc).unwrap().settled() {
+			tick(&mut doc);
+		}
+		blocked.recv_deadline(deadline).unwrap();
+		handle.get(&doc).unwrap().player.as_ref().unwrap().seek(0.5);
+		while handle.get(&doc).unwrap().last_pos_secs < 0.49 {
+			tick(&mut doc);
+		}
+		handle.with(&mut doc, |doc, view| view.show_stream(doc, &source, "clip.wav"));
+		assert!(handle.get(&doc).unwrap().last_pos_secs >= 0.49);
+		resume.send(()).unwrap();
+		while handle
+			.get(&doc)
+			.unwrap()
+			.wave_state
+			.borrow()
+			.bars
+			.is_empty()
+		{
+			tick(&mut doc);
+		}
+		assert_eq!(handle.get(&doc).unwrap().wave_state.borrow().bars[0], 0.75);
+		handle.unmount(&mut doc);
+	}
 }
