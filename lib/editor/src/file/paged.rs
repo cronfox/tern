@@ -19,15 +19,19 @@ pub trait TextSource: Send + Sync + 'static {
 	///
 	/// # Errors
 	/// The reader failed, or `canceled` stopped a multi-part scan.
-	fn read(&self, target: &PageTarget, canceled: &dyn Fn() -> bool)
-	-> io::Result<Option<TextPage>>;
+	fn read(
+		&self,
+		target: &PageTarget,
+		tab: u32,
+		canceled: &dyn Fn() -> bool,
+	) -> io::Result<Option<TextPage>>;
 
 	/// Absolute line and display column at the original byte `offset`,
 	/// computed independently after a distant window has painted.
 	///
 	/// # Errors
 	/// The reader failed or was canceled.
-	fn line(&self, offset: u64, canceled: &dyn Fn() -> bool) -> io::Result<(u64, u64)>;
+	fn line(&self, offset: u64, tab: u32, canceled: &dyn Fn() -> bool) -> io::Result<(u64, u64)>;
 }
 
 type Job<T> = flume::Receiver<io::Result<T>>;
@@ -60,6 +64,7 @@ struct Read {
 	/// An append while a user jump is pending must not turn the jump into
 	/// a tail-follow request just because the destination is near EOF.
 	explicit: bool,
+	tab:      u32,
 	source:   Arc<dyn TextSource>,
 	landing:  Landing,
 	viewport: Option<u64>,
@@ -73,6 +78,10 @@ pub(super) struct Paged {
 	source:         Arc<dyn TextSource>,
 	shown:          Option<Arc<dyn TextSource>>,
 	pub(super) doc: Rc<RefCell<Document>>,
+	/// Width used for remote column calculations and the origin to
+	/// recompute if the user changes tab stops while a line is clipped.
+	tab:            u32,
+	origin:         Option<u64>,
 	read:           Option<Read>,
 	line:           Option<Job<(u64, u64)>>,
 	copy:           Option<Job<String>>,
@@ -81,7 +90,12 @@ pub(super) struct Paged {
 
 /// Copy a selection spanning windows without growing the document. Share
 /// the same maximum explicit transfer as the paged hex clipboard.
-fn copy(source: &dyn TextSource, range: Range<u64>, stop: &dyn Fn() -> bool) -> io::Result<String> {
+fn copy(
+	source: &dyn TextSource,
+	range: Range<u64>,
+	tab: u32,
+	stop: &dyn Fn() -> bool,
+) -> io::Result<String> {
 	if range.end - range.start > stencil_code::limits::HEX_COPY as u64 {
 		return Err(io::ErrorKind::FileTooLarge.into());
 	}
@@ -89,7 +103,7 @@ fn copy(source: &dyn TextSource, range: Range<u64>, stop: &dyn Fn() -> bool) -> 
 	let mut at = range.start;
 	while at < range.end {
 		let page = source
-			.read(&PageTarget::Jump(at), stop)?
+			.read(&PageTarget::Jump(at), tab, stop)?
 			.ok_or(io::ErrorKind::UnexpectedEof)?;
 		if !page.bytes().contains(&at) {
 			return Err(io::ErrorKind::UnexpectedEof.into());
@@ -102,8 +116,10 @@ fn copy(source: &dyn TextSource, range: Range<u64>, stop: &dyn Fn() -> bool) -> 
 }
 
 impl Paged {
-	fn new(source: &Arc<dyn TextSource>, doc: Rc<RefCell<Document>>) -> Self {
+	fn new(source: &Arc<dyn TextSource>, doc: Rc<RefCell<Document>>, tab: u32) -> Self {
 		Self {
+			tab,
+			origin: None,
 			source: Arc::clone(source),
 			shown: None,
 			doc,
@@ -115,7 +131,8 @@ impl Paged {
 	}
 
 	fn start(&mut self, target: PageTarget, viewport: Option<u64>, wake: &Wake) -> io::Result<()> {
-		let explicit = matches!(target, PageTarget::Goto(..) | PageTarget::Find { .. });
+		let explicit =
+			matches!(target, PageTarget::Goto(..) | PageTarget::Find { .. } | PageTarget::LastLine);
 		let landing = match &target {
 			PageTarget::Cancel => {
 				if self
@@ -127,14 +144,16 @@ impl Paged {
 				}
 				return Ok(());
 			},
-			PageTarget::Jump(_) | PageTarget::Goto(..) => Landing::Jump,
+			PageTarget::Jump(_) | PageTarget::Goto(..) | PageTarget::LastLine => Landing::Jump,
 			PageTarget::Scroll(_) => Landing::Scroll,
 			PageTarget::Find { .. } => Landing::Find,
 		};
 		self.read = None;
 		let source = Arc::clone(&self.source);
-		let job = background(wake.clone(), move |stop| source.read(&target, stop))?;
-		self.read = Some(Read { source: Arc::clone(&self.source), landing, viewport, job, explicit });
+		let tab = self.tab;
+		let job = background(wake.clone(), move |stop| source.read(&target, tab, stop))?;
+		self.read =
+			Some(Read { source: Arc::clone(&self.source), landing, viewport, job, explicit, tab });
 		Ok(())
 	}
 
@@ -145,9 +164,18 @@ impl Paged {
 		doc: &mut Document,
 		wake: &Wake,
 	) -> io::Result<bool> {
+		let tab = view.tab_width();
+		if let (Some(offset), Some(shown)) = (self.origin, &self.shown)
+			&& (tab != self.tab || (view.waiting_for_origin() && self.line.is_none()))
+		{
+			let source = Arc::clone(shown);
+			view.set_page_origin(ui, None);
+			self.line = Some(background(wake.clone(), move |stop| source.line(offset, tab, stop))?);
+		}
+		self.tab = tab;
 		if let Some(range) = view.take_page_copy() {
 			let source = Arc::clone(&self.source);
-			self.copy = Some(background(wake.clone(), move |stop| copy(&*source, range, stop))?);
+			self.copy = Some(background(wake.clone(), move |stop| copy(&*source, range, tab, stop))?);
 		}
 		if let Some(result) = self.copy.as_ref().and_then(|job| job.try_recv().ok()) {
 			self.copy = None;
@@ -159,6 +187,10 @@ impl Paged {
 				Ok(origin) => {
 					view.set_page_origin(ui, Some(origin));
 					view.show(ui, doc);
+				},
+				Err(error) if view.waiting_for_origin() => {
+					view.page_navigation();
+					return Err(error);
 				},
 				Err(error) => tracing::warn!(%error, "could not count preceding log lines"),
 			}
@@ -182,6 +214,9 @@ impl Paged {
 					return Ok(true);
 				}
 				self.line = None;
+				if read.tab != tab && page.first_column != 0 {
+					page.first_line = None;
+				}
 				if page.first_line.is_none()
 					&& self
 						.shown
@@ -193,6 +228,7 @@ impl Paged {
 					page.first_column = column;
 				}
 				let offset = page.offset;
+				self.origin = (page.first_line.is_none() || page.first_column != 0).then_some(offset);
 				let current = Arc::ptr_eq(&read.source, &self.source);
 				let count = page.first_line.is_none() && current;
 				self.shown = Some(read.source);
@@ -204,7 +240,8 @@ impl Paged {
 				}
 				if count {
 					let source = Arc::clone(&self.source);
-					self.line = Some(background(wake.clone(), move |stop| source.line(offset, stop))?);
+					self.line =
+						Some(background(wake.clone(), move |stop| source.line(offset, tab, stop))?);
 				}
 				return Ok(true);
 			}
@@ -232,6 +269,25 @@ impl Paged {
 }
 
 impl FileView {
+	pub(super) fn pages_settled(&self, ui: &UiDocument) -> bool {
+		let Some(pages) = &self.fed.paged else {
+			return true;
+		};
+		pages.failed
+			|| (pages.read.is_none()
+				&& pages.line.is_none()
+				&& pages.copy.is_none()
+				&& pages
+					.shown
+					.as_ref()
+					.is_some_and(|s| Arc::ptr_eq(s, &pages.source))
+				&& self
+					.views
+					.code
+					.and_then(|code| code.view(ui))
+					.is_none_or(|v| !v.page_pending()))
+	}
+
 	/// Show a paged read-only source. `goto`, when set, is a one-shot
 	/// zero-based line/column. A new source denotes a fresh watch generation.
 	pub fn show_text_pages(
@@ -277,7 +333,8 @@ impl FileView {
 				view.begin_pages(ui, size);
 				view.show(ui, doc);
 			});
-			self.fed.paged = Some(Paged::new(source, doc));
+			let tab = code.view(ui).expect("mounted code view").tab_width();
+			self.fed.paged = Some(Paged::new(source, doc, tab));
 			target.get_or_insert(PageTarget::Jump(0));
 		}
 		if goto.is_some() {
@@ -349,7 +406,12 @@ mod tests {
 			self.0.len() as u64
 		}
 
-		fn read(&self, target: &PageTarget, _: &dyn Fn() -> bool) -> io::Result<Option<TextPage>> {
+		fn read(
+			&self,
+			target: &PageTarget,
+			_: u32,
+			_: &dyn Fn() -> bool,
+		) -> io::Result<Option<TextPage>> {
 			let focus = match target {
 				PageTarget::Find { query, .. } => {
 					let Some(i) = self.0.find(&query.pattern) else {
@@ -370,7 +432,7 @@ mod tests {
 			}))
 		}
 
-		fn line(&self, _: u64, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+		fn line(&self, _: u64, _: u32, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
 			Ok((0, 0))
 		}
 	}
@@ -386,7 +448,7 @@ mod tests {
 			FileMeta::new("log", Kind::Code, 7, Default::default(), false),
 			&Wake::Noop,
 		)));
-		let mut pages = Paged::new(&original, data.clone());
+		let mut pages = Paged::new(&original, data.clone(), view.tab_width());
 		let mut doc = data.borrow_mut();
 		view.begin_pages(&mut ui, 7);
 		let (tx, rx) = flume::unbounded();
@@ -417,7 +479,7 @@ mod tests {
 			FileMeta::new("log", Kind::Code, 5, Default::default(), false),
 			&Wake::Noop,
 		)));
-		let mut pages = Paged::new(&original, data.clone());
+		let mut pages = Paged::new(&original, data.clone(), view.tab_width());
 		let mut doc = data.borrow_mut();
 		view.begin_pages(&mut ui, 5);
 		let (tx, rx) = flume::unbounded();
@@ -440,7 +502,12 @@ mod tests {
 				14
 			}
 
-			fn read(&self, target: &PageTarget, _: &dyn Fn() -> bool) -> io::Result<Option<TextPage>> {
+			fn read(
+				&self,
+				target: &PageTarget,
+				_: u32,
+				_: &dyn Fn() -> bool,
+			) -> io::Result<Option<TextPage>> {
 				let PageTarget::Jump(at) = target else {
 					return Err(io::ErrorKind::InvalidInput.into());
 				};
@@ -457,11 +524,11 @@ mod tests {
 				}))
 			}
 
-			fn line(&self, _: u64, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+			fn line(&self, _: u64, _: u32, _: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
 				Ok((0, 0))
 			}
 		}
-		assert_eq!(copy(&Segments, 4..13, &|| false).unwrap(), "two three");
+		assert_eq!(copy(&Segments, 4..13, 4, &|| false).unwrap(), "two three");
 	}
 	#[test]
 	fn replacing_a_blocked_read_cancels_before_the_next_scan_slice() {

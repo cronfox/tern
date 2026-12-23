@@ -29,22 +29,29 @@ const BLOCK: usize = 256 * 1024;
 const SCAN: u64 = 16 << 20;
 const MAX_PATTERN: usize = 4096;
 const MAX_HIT: usize = PAGE / 4;
+const MAX_TAB: u32 = u8::MAX as u32;
 
 fn invalid() -> io::Error {
 	io::ErrorKind::InvalidData.into()
 }
 
-fn valid_position(offset: u64, line: u64, cells: u64) -> bool {
-	line <= offset && cells <= i64::MAX as u64 && cells <= (offset - line).saturating_mul(4)
+fn valid_position(offset: u64, line: u64, cells: u64, tab: u32) -> bool {
+	line <= offset
+		&& cells <= i64::MAX as u64
+		&& cells <= (offset - line).saturating_mul(u64::from(tab))
 }
 
 pub(super) fn serve(path: &Path, request: TextRequest) -> io::Result<Bytes> {
 	let mut file = disk::open_regular(path)?;
 	let size = file.metadata()?.len();
-	if size > i64::MAX as u64 || !valid_position(request.cursor, request.line, request.cells) {
+	let tab = if request.tab == 0 { 4 } else { request.tab };
+	if size > i64::MAX as u64
+		|| tab > MAX_TAB
+		|| !valid_position(request.cursor, request.line, request.cells, tab)
+	{
 		return Err(invalid());
 	}
-	let pos = Position { at: request.cursor, line: request.line, cells: request.cells };
+	let pos = Position { at: request.cursor, line: request.line, cells: request.cells, tab };
 	let response = match request.op.ok_or_else(invalid)? {
 		Op::Page(at) => {
 			let at = at.min(size);
@@ -53,6 +60,7 @@ pub(super) fn serve(path: &Path, request: TextRequest) -> io::Result<Bytes> {
 		Op::Goto(target) => locate(&mut file, size, size, pos, Some(target))?,
 		Op::CountTo(end) => locate(&mut file, size, end.min(size), pos, None)?,
 		Op::Find(find) => search(&mut file, size, find)?,
+		Op::LastLine(candidate) => last_line(&mut file, size, request.cursor, candidate)?,
 	};
 	Ok(response.encode_to_vec().into())
 }
@@ -228,11 +236,70 @@ fn window(file: &mut (impl Read + Seek), size: u64, focus: Range<u64>) -> io::Re
 	})
 }
 
+/// Vim G needs the first nonblank, not a byte in the final viewport.
+/// Each earlier nonblank supersedes the candidate in the suffix. This
+/// needs only one backward pass even for a line with enormous indentation.
+fn last_line(
+	file: &mut std::fs::File,
+	size: u64,
+	cursor: u64,
+	mut candidate: u64,
+) -> io::Result<TextResponse> {
+	let (codec, head) = Codec::sniff(file, size)?;
+	let mut at = if cursor == 0 {
+		if candidate != 0 {
+			return Err(invalid());
+		}
+		candidate = size;
+		size
+	} else {
+		if cursor <= head
+			|| candidate < cursor
+			|| candidate >= size
+			|| codec.utf16 && (cursor | candidate) % 2 != 0
+		{
+			return Err(invalid());
+		}
+		cursor
+	};
+	let stop = at.saturating_sub(SCAN).max(head);
+	let mut buf = Vec::new();
+	while at > stop {
+		let start = at.saturating_sub(BLOCK as u64).max(stop);
+		let base = (start.saturating_sub(4) & !u64::from(codec.utf16)).max(head);
+		read_into(file, base..at, &mut buf)?;
+		let left = codec.floor(&buf, (start - base) as usize, true);
+		let text = codec.text(&buf[left..]);
+		let bytes = text.as_bytes();
+		let brk = lines::last_break_before(bytes, bytes.len());
+		let line = brk.as_ref().map_or(0, |r| r.end);
+		if let Some(i) = bytes[line..]
+			.iter()
+			.position(|b| !matches!(*b, b' ' | b'\t'))
+		{
+			candidate = base + left as u64 + codec.raw_len(&text[..line + i]) as u64;
+		} else if at == size && line < bytes.len() {
+			// Vim stops on the last space or tab of a blank line. A final
+			// newline instead creates an empty line whose position is EOF.
+			candidate = size - if codec.utf16 { 2 } else { 1 };
+		}
+		at = base + left as u64;
+		if brk.is_some() {
+			return window(file, size, candidate..candidate);
+		}
+	}
+	if at == head {
+		return window(file, size, candidate..candidate);
+	}
+	Ok(TextResponse { next: Some(at), end: candidate, size, ..Default::default() })
+}
+
 #[derive(Clone, Copy)]
 struct Position {
 	at:    u64,
 	line:  u64,
 	cells: u64,
+	tab:   u32,
 }
 
 impl Position {
@@ -247,11 +314,11 @@ impl Position {
 		};
 		// Only the residue is needed for tab stops. A single line can
 		// exceed u32::MAX cells; the bounded block never can.
-		let residue = (self.cells % 4) as u32;
+		let residue = (self.cells % u64::from(self.tab)) as u32;
 		let width = if tail.is_ascii() && !tail.contains('\t') {
 			tail.len() as u64
 		} else {
-			u64::from(cells::col_from(tail, (0, residue), tail.len(), 4) - residue)
+			u64::from(cells::col_from(tail, (0, residue), tail.len(), self.tab) - residue)
 		};
 		self.cells = self.cells.saturating_add(width);
 		self.at += raw_len as u64;
@@ -437,7 +504,7 @@ fn decode(page: TextResponse) -> io::Result<TextPage> {
 			&& (page.offset < 2
 				|| page.offset % 2 != 0
 				|| len % 2 != 0 && page.offset + len as u64 != page.size)
-		|| !valid_position(page.offset, page.first_line.unwrap_or(0), page.cells)
+		|| !valid_position(page.offset, page.first_line.unwrap_or(0), page.cells, MAX_TAB)
 		|| page.first_line.is_none() && page.cells != 0
 	{
 		return Err(invalid());
@@ -486,7 +553,14 @@ fn request(
 			return Err(invalid());
 		}
 		let response = TextResponse::decode(bytes).map_err(|_| invalid())?;
-		if response.size > i64::MAX as u64 {
+		if response.size > i64::MAX as u64
+			|| response.at.is_some()
+				&& !valid_position(
+					response.offset,
+					response.first_line.unwrap_or(0),
+					response.cells,
+					request.tab,
+				) {
 			return Err(invalid());
 		}
 		let Some(next) = response.next else {
@@ -504,7 +578,7 @@ fn request(
 				},
 				Op::CountTo(end) => {
 					let offset = (*end).min(response.size);
-					if !valid_position(offset, response.line, response.cells)
+					if !valid_position(offset, response.line, response.cells, request.tab)
 						|| response.line < request.line
 						|| offset < request.cursor
 						|| offset - request.cursor > SCAN + 3
@@ -520,6 +594,21 @@ fn request(
 						.at
 						.is_none_or(|actual| actual.abs_diff(requested) > 3)
 						|| response.at != Some(response.end)
+					{
+						return Err(invalid());
+					}
+				},
+				Op::LastLine(candidate) => {
+					let end = if request.cursor == 0 {
+						response.size
+					} else {
+						request.cursor
+					};
+					if response.at != Some(response.end)
+						|| response.end < end.saturating_sub(SCAN + 3)
+						|| (request.cursor != 0
+							&& response.end >= request.cursor
+							&& response.end != *candidate)
 					{
 						return Err(invalid());
 					}
@@ -557,9 +646,26 @@ fn request(
 					find.start = next;
 				}
 			},
+			Op::LastLine(candidate) => {
+				let end = if request.cursor == 0 {
+					response.size
+				} else {
+					request.cursor
+				};
+				if next == 0
+					|| !(SCAN..=SCAN + 3).contains(&end.saturating_sub(next))
+					|| response.end < next
+					|| response.end >= response.size
+					|| response.end >= end && response.end != *candidate
+				{
+					return Err(invalid());
+				}
+				request.cursor = next;
+				*candidate = response.end;
+			},
 			Op::Goto(_) | Op::CountTo(_) => {
 				if !(SCAN - 3..=SCAN + 3).contains(&next.saturating_sub(request.cursor))
-					|| !valid_position(next, response.line, response.cells)
+					|| !valid_position(next, response.line, response.cells, request.tab)
 					|| response.line < request.line
 					|| response.line - request.line > next - request.cursor
 					|| matches!(request.op, Some(Op::CountTo(end)) if next >= end)
@@ -603,11 +709,14 @@ impl TextSource for Reader {
 	fn read(
 		&self,
 		target: &PageTarget,
+		tab: u32,
 		canceled: &dyn Fn() -> bool,
 	) -> io::Result<Option<TextPage>> {
-		let run = |op| request(self, TextRequest { op: Some(op), ..Default::default() }, canceled);
+		let run =
+			|op| request(self, TextRequest { op: Some(op), tab, ..Default::default() }, canceled);
 		let response = match target {
 			PageTarget::Jump(at) | PageTarget::Scroll(at) => run(Op::Page(*at))?,
+			PageTarget::LastLine => run(Op::LastLine(0))?,
 			PageTarget::Goto(line, column) => {
 				run(Op::Goto(TextGoto { line: *line, column: u64::from(*column) }))?
 			},
@@ -644,8 +753,8 @@ impl TextSource for Reader {
 		decode(response).map(Some)
 	}
 
-	fn line(&self, offset: u64, canceled: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
-		let req = TextRequest { op: Some(Op::CountTo(offset)), ..Default::default() };
+	fn line(&self, offset: u64, tab: u32, canceled: &dyn Fn() -> bool) -> io::Result<(u64, u64)> {
+		let req = TextRequest { op: Some(Op::CountTo(offset)), tab, ..Default::default() };
 		let response = request(self, req, canceled)?;
 		Ok((response.line, response.cells))
 	}
@@ -662,6 +771,47 @@ mod tests {
 	fn query(file: &NamedTempFile, op: Op) -> TextResponse {
 		let bytes = serve(file.path(), TextRequest { op: Some(op), ..Default::default() }).unwrap();
 		TextResponse::decode(bytes).unwrap()
+	}
+
+	/// The read can already include an append when its watch notification
+	/// arrives. The viewport starts inside the preceding oversized record.
+	#[test]
+	fn a_refresh_keeps_the_jump_and_match_below_a_clipped_record() {
+		use stencil_code::{CodeView, Document, FileMeta, Kind, Layout, paged::Landing};
+		use stencil_thread::Wake;
+
+		let mut file = NamedTempFile::new().unwrap();
+		file.as_file_mut().seek(SeekFrom::Start(131_072)).unwrap();
+		file.write_all(b"\nneedle\nappended\n").unwrap();
+		let size = file.as_file().metadata().unwrap().len();
+		for (landing, op, expected) in [
+			(Landing::Jump, Op::Goto(TextGoto { line: 1, column: 0 }), 131_073..131_073),
+			(
+				Landing::Find,
+				Op::Find(TextFind { pattern: "needle".into(), end: size, ..Default::default() }),
+				131_073..131_079,
+			),
+		] {
+			let mut ui = stencil_ui::Document::new();
+			let body = ui.body();
+			let mut view = CodeView::mount(&mut ui, body, Layout::Block);
+			let meta = FileMeta::new("log", Kind::Code, size, Default::default(), false);
+			let mut doc = Document::new(Rope::new(), meta, &Wake::Noop);
+			view.begin_pages(&mut ui, size);
+			view.install_page(&mut ui, &mut doc, landing, decode(query(&file, op)).unwrap());
+			assert_eq!(view.page_selection(&doc).range(), expected);
+			if landing == Landing::Find {
+				file.write_all(b"new record\n").unwrap();
+			}
+			let PageTarget::Scroll(at) =
+				view.refresh_target(&doc, file.as_file().metadata().unwrap().len())
+			else {
+				panic!("a watch refresh must not move the destination to EOF");
+			};
+			let page = decode(query(&file, Op::Page(at))).unwrap();
+			view.install_page(&mut ui, &mut doc, Landing::Scroll, page);
+			assert_eq!(view.page_selection(&doc).range(), expected);
+		}
 	}
 
 	#[test]
@@ -793,6 +943,76 @@ mod tests {
 	}
 
 	#[test]
+	fn clipped_positions_use_requested_tab_stops_through_block_boundaries() {
+		let mut file = NamedTempFile::new().unwrap();
+		file.write_all(b"\t").unwrap();
+		file.write_all(&vec![b'x'; BLOCK - 1]).unwrap();
+		file.write_all(b"\t").unwrap();
+		file.write_all(&vec![b'y'; 2 * PAGE]).unwrap();
+		let read = |op| {
+			let req = TextRequest { op: Some(op), tab: 8, ..Default::default() };
+			TextResponse::decode(serve(file.path(), req).unwrap()).unwrap()
+		};
+		let point = read(Op::CountTo(BLOCK as u64 + 1));
+		assert_eq!((point.line, point.cells), (0, BLOCK as u64 + 8));
+		let page = read(Op::Goto(TextGoto { line: 0, column: (BLOCK + PAGE) as u64 }));
+		assert_eq!(page.cells, page.offset + 7);
+		let req = TextRequest { op: Some(Op::CountTo(1)), tab: u32::MAX, ..Default::default() };
+		assert!(serve(file.path(), req).is_err());
+	}
+
+	#[test]
+	fn last_line_reaches_the_first_nonblank_of_an_oversized_record() {
+		let mut file = NamedTempFile::new().unwrap();
+		file.write_all(b"head\r\n \t").unwrap();
+		file.write_all(&vec![b'x'; BLOCK + PAGE]).unwrap();
+		let page = query(&file, Op::LastLine(0));
+		assert_eq!(page.at, Some(8));
+		assert!(page.data.len() <= PAGE);
+		file.write_all(b"\r\n\t  ").unwrap();
+		let tail = query(&file, Op::LastLine(0));
+		assert_eq!(tail.at, Some(tail.size - 1));
+		file.write_all(b"\n").unwrap();
+		let empty = query(&file, Op::LastLine(0));
+		assert_eq!(empty.at, Some(empty.size));
+	}
+
+	#[test]
+	fn last_line_preserves_utf16_and_whitespace_across_reverse_blocks() {
+		let mut file = NamedTempFile::new().unwrap();
+		file.write_all(b"\xfe\xff\0a\0\r").unwrap();
+		file.write_all(&[0, b' '].repeat(BLOCK / 2 + 1)).unwrap();
+		for unit in "\u{10400}text".encode_utf16() {
+			file.write_all(&unit.to_be_bytes()).unwrap();
+		}
+		let tail = query(&file, Op::LastLine(0));
+		assert_eq!(tail.at, Some(BLOCK as u64 + 8));
+		let page = decode(tail).unwrap();
+		assert_eq!(page.text.text(page.focus.start..page.text.len()), "\u{10400}text");
+	}
+
+	#[test]
+	fn last_line_carries_a_distant_first_nonblank_across_scan_slices() {
+		let mut file = NamedTempFile::new().unwrap();
+		file.write_all(b"head\r\n").unwrap();
+		let block = vec![b' '; BLOCK];
+		for _ in 0..=SCAN / BLOCK as u64 {
+			file.write_all(&block).unwrap();
+		}
+		let at = file.stream_position().unwrap();
+		file.write_all(b"Z").unwrap();
+		let first = query(&file, Op::LastLine(0));
+		assert!(first.data.is_empty());
+		let req = TextRequest {
+			op: Some(Op::LastLine(first.end)),
+			cursor: first.next.unwrap(),
+			..Default::default()
+		};
+		let tail = TextResponse::decode(serve(file.path(), req).unwrap()).unwrap();
+		assert_eq!(tail.at, Some(at));
+	}
+
+	#[test]
 	fn clipped_columns_count_display_cells_while_goto_counts_characters() {
 		let mut file = NamedTempFile::new().unwrap();
 		write!(file, "head\rx\t界{}", "z".repeat(120_000)).unwrap();
@@ -821,6 +1041,7 @@ mod tests {
 			cursor: first.next.unwrap(),
 			line:   first.line,
 			cells:  first.cells,
+			tab:    4,
 		})
 		.unwrap();
 		let tail = TextResponse::decode(bytes).unwrap();
@@ -984,6 +1205,7 @@ mod tests {
 			cursor: SCAN,
 			line:   first.line,
 			cells:  first.cells,
+			tab:    4,
 		})
 		.unwrap();
 		let second = TextResponse::decode(bytes).unwrap();

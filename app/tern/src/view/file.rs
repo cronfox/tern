@@ -1340,12 +1340,10 @@ impl Files {
 		// text. Unlike a viewer it needs an actual document, not a page.
 		for i in 0..self.handles.len() {
 			let b = &self.handles[i];
-			let bound = match b.doc {
-				Some(id) => self.doc(id),
-				None => self.doc_of(&b.file),
-			};
-			if let Some(d) =
-				bound.filter(|d| d.paged_text() && d.size <= stencil_code::limits::EDITABLE)
+			if b.doc.is_none()
+				&& let Some(d) = self
+					.doc_of(&b.file)
+					.filter(|d| d.paged_text() && d.size <= stencil_code::limits::EDITABLE)
 			{
 				self.load_replica(d.id);
 			}

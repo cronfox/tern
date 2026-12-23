@@ -18,6 +18,8 @@ pub enum PageTarget {
 	Scroll(u64),
 	/// Zero-based line and character column.
 	Goto(u64, u32),
+	/// Vim G: the first non-blank of the actual final record, not EOF.
+	LastLine,
 	/// Find in the whole file, wrapping once.
 	Find {
 		/// Pattern, flags and optional absolute selection scope.
@@ -124,6 +126,9 @@ pub(crate) struct Window {
 	span:                Span,
 	pub(crate) line:     Option<u64>,
 	column:              u64,
+	/// Local display column immediately before the first tab. After that
+	/// tab, local and physical columns advance by the same amounts.
+	first_tab:           Option<u32>,
 	pub(crate) target:   Option<PageTarget>,
 	pub(crate) query:    Option<Query>,
 	pub(crate) relative: Option<(String, usize)>,
@@ -148,10 +153,16 @@ impl Window {
 	}
 
 	pub(crate) fn measure(&mut self, text: &Rope, tab: u32) {
+		self.first_tab = None;
 		self.widest = text
 			.lines_at(0)
 			.enumerate()
 			.map(|(i, (_, s))| {
+				if i == 0
+					&& let Some(at) = s.find('\t')
+				{
+					self.first_tab = Some(cells::col_from(&s, (0, 0), at, tab));
+				}
 				let width = if s.is_ascii() && !s.as_bytes().contains(&b'\t') {
 					s.len() as u32
 				} else {
@@ -177,6 +188,14 @@ impl CodeView {
 			..Default::default()
 		}));
 		self.search.find.read_only(ui);
+	}
+
+	/// A command queued in the code view but not yet handed to its reader.
+	pub fn page_pending(&self) -> bool {
+		self
+			.pages
+			.as_ref()
+			.is_some_and(|p| p.target.is_some() || p.copy.is_some() || p.relative.is_some())
 	}
 
 	/// Last explicit destination since the last frame.
@@ -210,10 +229,20 @@ impl CodeView {
 		if line != 0 {
 			return col;
 		}
-		self
-			.pages
-			.as_ref()
-			.map_or(col, |p| col.saturating_add(p.column.min(u64::from(u32::MAX)) as u32))
+		let Some(page) = &self.pages else {
+			return col;
+		};
+		// The first tab aligns the fragment to the physical line's next
+		// stop. It can be shorter or longer than the local rope's first tab.
+		let mut origin = page.column;
+		if let Some(before) = page.first_tab.filter(|&before| col > before) {
+			let tab = u64::from(self.tab_width());
+			let before = u64::from(before);
+			origin = ((origin + before) / tab - before / tab) * tab;
+		}
+		origin
+			.saturating_add(u64::from(col))
+			.min(u64::from(u32::MAX)) as u32
 	}
 
 	/// An ordinary explicit request supersedes any deferred relative or Vim
@@ -307,6 +336,12 @@ impl CodeView {
 	/// An explicit push past a page edge may advance beyond the old top.
 	/// But if the reader scrolled back, never clamp that new position away.
 	pub fn accept_scroll(&mut self, doc: &Document, requested_at: u64, next: &TextPage) -> bool {
+		// A pending relative jump is tied to this exact window's origin.
+		// Discard even an overlapping refill rather than rebase the input
+		// against a different line while the old count is still in flight.
+		if self.waiting_for_origin() {
+			return false;
+		}
 		let current = self.viewport_byte(doc);
 		current == requested_at || next.bytes().contains(&current)
 	}
@@ -316,7 +351,8 @@ impl CodeView {
 	pub fn refresh_target(&mut self, doc: &Document, size: u64) -> PageTarget {
 		let at = self.viewport_byte(doc);
 		let span = self.pages.as_ref().unwrap().span;
-		let tail = span.end(&doc.text) == span.size
+		let end = span.end(&doc.text);
+		let tail = end == span.size
 			&& self.sels.primary().is_empty()
 			&& self.offset() + f64::from(self.text.size[1])
 				>= self.text.map.rows() as f64 * self.row_h() - 1.0
@@ -324,7 +360,10 @@ impl CodeView {
 		if at >= size || (tail && size > span.size) {
 			PageTarget::Jump(u64::MAX)
 		} else {
-			PageTarget::Scroll(at)
+			// Refresh the same window. Centering on its top visible byte
+			// drops the lower half when a single record fills the first
+			// half, clamping a visible caret or match to the wrong line.
+			PageTarget::Scroll(span.offset.midpoint(end))
 		}
 	}
 
@@ -415,6 +454,10 @@ impl CodeView {
 				return None;
 			}
 			let prefix = next.text.text(0..local);
+			// A preceding tab destroys the phase needed to invert its width.
+			if prefix.contains('\t') {
+				return None;
+			}
 			let cells = cells::col_from(&prefix, (0, 0), local, self.tab_width());
 			Some((first, previous.column.checked_sub(u64::from(cells))?))
 		} else {

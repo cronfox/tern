@@ -234,7 +234,7 @@ impl CodeView {
 		match motion {
 			PageMotion::Line(line) => {
 				self.pages.as_mut().expect("paged document").target = Some(match line {
-					None => PageTarget::Jump(u64::MAX),
+					None => PageTarget::LastLine,
 					Some(1) => PageTarget::Jump(0),
 					Some(n) => PageTarget::Goto((n - 1) as u64, 0),
 				});
@@ -294,7 +294,8 @@ impl CodeView {
 			return;
 		};
 		let head = match (landing, &mut page.motion) {
-			(Landing::Jump, PageMotion::Line(_)) => {
+			(Landing::Jump, PageMotion::Line(None)) => at,
+			(Landing::Jump, PageMotion::Line(Some(_))) => {
 				motion::first_non_blank(&doc.text, doc.text.byte_to_line(at))
 			},
 			(Landing::Find, PageMotion::Search { dir, count }) => {
@@ -650,9 +651,9 @@ mod tests {
 	#[test]
 	fn paged_vim_reveals_the_requested_line_and_restores_visual_mode() {
 		let (mut ui, code) = mounted();
-		assert!(matches!(keys(&mut ui, code, "G"), PageTarget::Jump(u64::MAX)));
+		assert!(matches!(keys(&mut ui, code, "G"), PageTarget::LastLine));
 		code.with(&mut ui, |ui, view, doc| {
-			view.install_page(ui, doc, Landing::Jump, page(999_992, "x\n  tail", 8..8));
+			view.install_page(ui, doc, Landing::Jump, page(999_992, "x\n  tail", 4..4));
 			assert_eq!(view.primary_head(), 4);
 		});
 		assert!(matches!(keys(&mut ui, code, "310000gg"), PageTarget::Goto(309_999, 0)));
@@ -663,6 +664,15 @@ mod tests {
 		});
 	}
 
+	#[test]
+	fn paged_vim_g_lands_on_the_resolved_last_record_even_before_the_tail_window() {
+		let (mut ui, code) = mounted();
+		assert!(matches!(keys(&mut ui, code, "G"), PageTarget::LastLine));
+		code.with(&mut ui, |ui, view, doc| {
+			view.install_page(ui, doc, Landing::Jump, page(0, "   beginning", 3..3));
+			assert_eq!(view.absolute_byte(doc, view.primary_head()), 3);
+		});
+	}
 	#[test]
 	fn paged_vim_queues_repeats_during_a_read_and_esc_cancels_them() {
 		let (mut ui, code) = mounted();

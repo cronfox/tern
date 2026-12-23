@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use stencil_files::ops::Op;
+use stencil_files::ops::{Op, UndoRecord};
 use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 
@@ -321,17 +321,12 @@ pub fn commit_rename(app: &mut Tern, pane_id: u64, from: PathBuf, new_name: &str
 		app.render();
 		return;
 	}
-	let host = hosts::host_of(pane_id);
 	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::explorer::ExplorerView>(pane_id)
 	{
-		view.pending_select = Some(to.clone());
-		view
-			.backend
-			.run_op(Op::Rename { from: from.clone(), to: to.clone() });
+		view.backend.run_op(Op::Rename { from, to });
 	}
-	file::moved(app, &FileRef { host, path: from }, &FileRef { host, path: to });
 	app.render();
 }
 
@@ -408,8 +403,27 @@ pub fn open_in_default_app(app: &mut Tern, host: HostId, path: &Path) {
 	}
 }
 
-/// Surfaces the outcome of a finished file operation as a toast.
-pub fn handle_op_done(app: &mut Tern, done: OpFinished) {
+/// Follow only moves the host confirmed. The undo record lists successes
+/// even for partial batches and reverses direction on undo.
+pub fn handle_op_done(app: &mut Tern, pane_id: u64, done: OpFinished) {
+	let host = hosts::host_of(pane_id);
+	let follow = |app: &mut Tern, from, to| {
+		file::moved(app, &FileRef { host, path: from }, &FileRef { host, path: to })
+	};
+	match done.outcome.record {
+		Some(UndoRecord::Renamed { from, to }) => {
+			if let Some(view) = app.stage.registered_mut::<super::ExplorerView>(pane_id) {
+				view.pending_select = Some(to.clone());
+			}
+			follow(app, from, to);
+		},
+		Some(UndoRecord::Moved { pairs }) => {
+			for (from, to) in pairs {
+				follow(app, from, to);
+			}
+		},
+		_ => {},
+	}
 	if let Some((_, err)) = done.outcome.errors.first() {
 		toast(app, ToastLevel::Error, err.clone());
 		return;
@@ -438,6 +452,50 @@ pub fn primary_selected_path(app: &Tern, pane_id: u64) -> Option<PathBuf> {
 		.stage
 		.registered::<crate::view::explorer::ExplorerView>(pane_id)?;
 	view.primary_selected().map(|e| e.path.clone())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_open_file_follows_only_confirmed_explorer_renames() {
+	use crate::{session::Session, settings::Settings};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().canonicalize().unwrap();
+	let original = FileRef::local(root.join("source.txt"));
+	let conflict = FileRef::local(root.join("exists.txt"));
+	let target = FileRef::local(root.join("renamed.txt"));
+	std::fs::write(&original.path, "source").unwrap();
+	std::fs::write(&conflict.path, "other").unwrap();
+	let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
+	app.ui.set_viewport(1280., 800., 1.);
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.render();
+	let block = file::open(&mut app, Open::new(original.clone(), Where::Tab)).unwrap();
+	let pane = app.session.open_explorer(Some(root), Where::Beside);
+	app.render();
+	let until = |app: &mut Tern, ready: fn(&super::ExplorerView) -> bool| {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while !app
+			.stage
+			.registered::<super::ExplorerView>(pane)
+			.is_some_and(ready)
+		{
+			app.poll();
+			app.render();
+			assert!(std::time::Instant::now() < deadline, "explorer operation did not settle");
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+	};
+	until(&mut app, |v| v.backend.opened);
+	commit_rename(&mut app, pane, original.path.clone(), "exists.txt");
+	assert_eq!(app.session.blocks_showing(&original), [block]);
+	commit_rename(&mut app, pane, original.path.clone(), "renamed.txt");
+	until(&mut app, |v| v.backend.can_undo());
+	assert_eq!(app.session.blocks_showing(&target), [block]);
+	assert_eq!(std::fs::read_to_string(&conflict.path).unwrap(), "other");
+	undo(&mut app, pane);
+	until(&mut app, |v| v.backend.can_redo());
+	assert_eq!(app.session.blocks_showing(&original), [block]);
 }
 
 fn unique_name(base: &str, existing: &[String]) -> String {

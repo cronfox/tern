@@ -310,10 +310,40 @@ fn paged_relative_jump_waits_for_the_distant_gutter() {
 		let mut page = window(8000, 100_000, "a\nb\nc", 2..2, 0);
 		page.first_line = None;
 		view.install_page(ui, doc, Landing::Jump, page);
+		let prior = view.viewport_byte(doc);
 		view.submit_goto(ui, doc, "+5:3");
 		assert!(view.take_page_target().is_none());
+		let refill = window(7998, 100_000, "x\na\nb\nc", 2..2, 3999);
+		assert!(!view.accept_scroll(doc, prior, &refill));
 		view.set_page_origin(ui, Some((4000, 0)));
 		assert!(matches!(view.take_page_target(), Some(PageTarget::Goto(4006, 2))));
+	});
+}
+
+#[test]
+fn paged_clipped_tabs_follow_the_physical_line_origin() {
+	use crate::paged::Landing;
+	let (mut app, _) = app("", Layout::Block, 420.0, 220.0);
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.begin_pages(ui, 100_000);
+		view.set_tab_width(ui, doc, 8);
+		let mut page = window(32_773, 100_000, "a\tb\tc\n\t", 2..2, 7);
+		page.first_column = 32_773;
+		view.install_page(ui, doc, Landing::Jump, page);
+		assert_eq!(view.facts(doc).col, 32_777);
+		view.set_caret(ui, doc, 4);
+		assert_eq!(view.facts(doc).col, 32_785);
+		let next = window(32_777, 100_000, "c\n\t", 0..0, 7);
+		assert_eq!(view.overlapping_origin(doc, &next), Some((7, 32_784)));
+		view.set_caret(ui, doc, 7);
+		assert_eq!(view.facts(doc).col, 9);
+		view.set_tab_width(ui, doc, 4);
+		let mut page = window(32_769, 100_000, "\t", 1..1, 0);
+		page.first_column = 32_769;
+		view.install_page(ui, doc, Landing::Jump, page);
+		assert_eq!(view.facts(doc).col, 32_773);
 	});
 }
 

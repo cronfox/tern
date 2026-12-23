@@ -379,7 +379,7 @@ fn remote_large_file_views_can_read_the_tail_past_the_replica_limit() {
 		let reader = d.remote.as_ref().unwrap();
 		if kind == Kind::Code {
 			let page = reader
-				.read(&PageTarget::Jump(end), &|| false)
+				.read(&PageTarget::Jump(end), 4, &|| false)
 				.unwrap()
 				.unwrap();
 			assert!(page.text.to_string().ends_with("done\n"));
@@ -389,6 +389,50 @@ fn remote_large_file_views_can_read_the_tail_past_the_replica_limit() {
 			assert_eq!(&tail[..5], b"done\n");
 		}
 	}
+}
+
+/// A block writing a file while its read-only view is being inspected
+/// must wait for a real replica rather than lose the queued save.
+#[test]
+fn a_pending_document_save_survives_promotion_from_paged_text() {
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, block) = window_on(&hub, dir.path());
+	let file = FileRef { host: 7, path: dir.path().join("query.sql") };
+	std::fs::write(&file.path, b"select 1;\n".repeat(1024)).unwrap();
+	let size = stencil_code::limits::FULL + 1;
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(&file.path)
+		.unwrap()
+		.set_len(size)
+		.unwrap();
+	app.files.client.in_process(file.host, &hub);
+	app.files.linked.push((file.host, None));
+	let id = app.files.client.open_view(&file);
+	app.files.push_doc(Doc::new(id, file.clone(), Kind::Code));
+	let handle = open_document(&mut app, block, &file, false);
+	replace_document(&mut app, handle, "select 2;\n");
+	save_document(&mut app, handle, None, None, false);
+
+	// Deliver the real hub replies in window order, with a truncation
+	// between inspection and open. The promoted document is now small.
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while document_save_state(&app, handle) == SaveState::Saving {
+		let events: Vec<_> = app.files.client.poll().collect();
+		for event in events {
+			if matches!(&event, FileEvent::Bytes{size: n,..} if *n==size) {
+				std::fs::write(&file.path, b"select 1;\n").unwrap();
+			}
+			events::apply(&mut app, event, 0.0);
+		}
+		flush_handles(&mut app);
+		app.files.bind_handles();
+		assert!(Instant::now() < deadline, "queued save never completed");
+		thread::sleep(Duration::from_millis(2));
+	}
+	assert_eq!(document_save_state(&app, handle), SaveState::Saved { created: false });
+	assert_eq!(std::fs::read_to_string(&file.path).unwrap(), "select 2;\n");
 }
 
 /// A Windows client opens the drive path every way tools write it, not a

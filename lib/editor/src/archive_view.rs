@@ -1109,6 +1109,7 @@ impl ArchiveView {
 				Icon::for_entry(&node.name, kind),
 				node.path.clone(),
 				node.name.clone(),
+				node.kind == EntryKind::File,
 			)
 		});
 		ui!(patch ui, self.tree_el =>
@@ -1128,7 +1129,7 @@ impl ArchiveView {
 						}}
 					</div>
 				}
-				for (row, node, is_dir, icon, path, display_name) in entries, key = (node.path.clone(), is_dir) {
+				for (row, node, is_dir, icon, path, display_name, can_open) in entries, key = (node.path.clone(), node.kind) {
 					<button class="ed-arch-row" class:dir={is_dir} class:file={!is_dir}
 						class:encrypted={node.encrypted} class:busy={busy_path == Some(node.path.as_str())}
 						type="button" role="treeitem" disabled={(node.kind == EntryKind::Symlink).then_some(true)}
@@ -1138,7 +1139,7 @@ impl ArchiveView {
 							with_state::<ArchiveView, _>(ui, root, |ui, archive| {
 								if is_dir {
 									archive.toggle_dir(ui, &path);
-								} else {
+								} else if can_open {
 									archive.open_entry(ui, &path, &display_name);
 								}
 							});

@@ -117,6 +117,16 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 					_ => None,
 				};
 				if let Some(view) = view {
+					// A handle that attached during inspection can already have
+					// an edit queued. Promote before flush_handles sees Ready
+					// with no text and refuses that edit as a binary-file write.
+					if view == Kind::Code
+						&& size <= stencil_code::limits::EDITABLE
+						&& app.files.handles.iter().any(|b| b.doc == Some(id))
+					{
+						app.files.load_replica(id);
+						return;
+					}
 					let head: Arc<[u8]> = head.into();
 					let reader = app.files.remote_reader(&file, size, Arc::clone(&head));
 					let Some(d) = app.files.doc_mut(id) else {

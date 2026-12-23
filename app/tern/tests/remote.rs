@@ -1243,7 +1243,11 @@ fn a_paged_log_keeps_its_remote_reader_after_a_directory_move() {
 		let state = view::fileworld::state(app);
 		let row = state.as_array()?.iter().find(|row| row["id"] == id)?;
 		assert_ne!(row["load"], "failed", "{row}");
-		(row["caret"][0] == line && row["caret"][1] == 5).then_some(())
+		if !file::settled(app, id) {
+			return None;
+		}
+		assert_eq!(row["caret"], serde_json::json!([line, 5]), "settled before the jump landed");
+		Some(())
 	};
 	view_until(&mut app, "a remote line beyond the first page", |app| at(app, 7000));
 	assert!(!Action::Save.available(&app));

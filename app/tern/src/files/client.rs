@@ -483,7 +483,7 @@ struct Reading {
 	asking: bool,
 	/// A loopback consumer can abandon the window before it is dispatched.
 	#[cfg(native)]
-	page:   Option<crate::daemon::remote::FileDemand>,
+	page:   Option<(crate::daemon::remote::FileDemand, u64)>,
 }
 
 /// A request held until the window's own changes are acknowledged.
@@ -795,7 +795,16 @@ impl Files {
 	/// One window of an origin response, only while its consumer is waiting.
 	#[cfg(native)]
 	pub(crate) fn page_bytes(&mut self, host: HostId, ask: &crate::daemon::remote::FileAsk) -> u64 {
-		self.queue_bytes(host, Path::new(&ask.path), ask.range.clone(), Some(ask.demand.clone()))
+		let generation = match self.links.get(&host) {
+			Some(Link::Daemon { client, .. }) => client.view_generation(),
+			_ => 0,
+		};
+		self.queue_bytes(
+			host,
+			Path::new(&ask.path),
+			ask.range.clone(),
+			Some((ask.demand.clone(), generation)),
+		)
 	}
 
 	fn queue_bytes(
@@ -803,7 +812,7 @@ impl Files {
 		host: HostId,
 		path: &Path,
 		range: Range<u64>,
-		#[cfg(native)] page: Option<crate::daemon::remote::FileDemand>,
+		#[cfg(native)] page: Option<(crate::daemon::remote::FileDemand, u64)>,
 	) -> u64 {
 		let ticket = self.ticket();
 		self.tickets.insert(
@@ -864,7 +873,11 @@ impl Files {
 				return;
 			};
 			#[cfg(native)]
-			if reading.page.as_ref().is_some_and(|page| !page.wanted()) {
+			if reading
+				.page
+				.as_ref()
+				.is_some_and(|(page, _)| !page.wanted())
+			{
 				self.fail(ticket, Error::Io(String::from("the file request was canceled")));
 				continue;
 			}
@@ -873,6 +886,15 @@ impl Files {
 				Request::Bytes { id: ticket, path: reading.path.clone(), offset: reading.next, len };
 			reading.next += len;
 			reading.asking = true;
+			#[cfg(native)]
+			if let Some((_, generation)) = &reading.page
+				&& let Some(Link::Daemon { client, up: true, .. }) = self.links.get(&host)
+			{
+				// A queued HTTP window belongs to the original player grant.
+				// Never replay it after that connection has been replaced.
+				client.file_for_view(request, *generation);
+				continue;
+			}
 			// A link that is down fails the read, which then waits no more.
 			self.ask(host, ticket, request);
 		}

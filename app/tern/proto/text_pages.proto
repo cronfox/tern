@@ -10,11 +10,16 @@ message TextRequest {
     TextGoto goto = 2;
     TextFind find = 3;
     uint64 count_to = 4;
+    // Scan backward from EOF for the last line's first nonblank. Zero
+    // initially; on continuation, the best offset in the scanned suffix.
+    uint64 last_line = 8;
   }
   uint64 cursor = 5;
   uint64 line = 6;
   // Display cells before cursor in its line, including tab expansion.
   uint64 cells = 7;
+  // Effective display tab width (1..255, zero defaults to four).
+  uint32 tab = 9;
 }
 
 message TextGoto {
@@ -43,6 +48,7 @@ message TextResponse {
   // A completed page contains the byte range [at, end) to reveal. No at
   // after the final search slice means no match in the requested range.
   optional uint64 at = 4;
+  // For a last_line continuation: best offset in the scanned suffix.
   uint64 end = 5;
   uint64 size = 6;
   uint64 offset = 7;

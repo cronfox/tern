@@ -1211,11 +1211,14 @@ impl FileView {
 		u32::try_from(line).ok()
 	}
 
-	/// Whether the shown binary views finished their background work: the
-	/// image decoded and on screen (or failed), the SVG drawing redrawn
-	/// after edits, the hex view's pages read and its find counted, Compare's
+	/// Whether the shown views finished their background work: the image
+	/// decoded and on screen (or failed), the SVG drawing redrawn after
+	/// edits, hex and text pages and their search results ready, Compare's
 	/// diff landed.
 	pub fn media_settled(&self, ui: &UiDocument) -> bool {
+		if matches!(self.mode, Mode::Text | Mode::Source) && !self.pages_settled(ui) {
+			return false;
+		}
 		let image =
 			self.mode == Mode::Image || (self.kind == Kind::Vector && self.mode == Mode::Source);
 		let image = !image
